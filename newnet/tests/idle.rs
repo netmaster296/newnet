@@ -77,7 +77,7 @@ fn traffic_resets_the_idle_clock() {
     let conn = open(&mut a, &mut b, 3);
     let t = IDLE_TTL - 10;
     let d = a
-        .send_frame(conn, &Frame { ftype: newnet::streams::FRAME_DGRAM, id: 0, off: 0, cum: 0, sacks: vec![], data: vec![7] })
+        .send_frame(conn, &Frame { ftype: newnet::streams::FRAME_DGRAM, id: 0, off: 0, ack: None, data: vec![7] })
         .unwrap();
     b.on_datagram(&d, t);
     b.tick_sessions(IDLE_TTL + 5, 3);

@@ -1,5 +1,8 @@
 // Ordered reliable streams inside a session. Frames ride data packets.
 // No head-of-line blocking across streams: each stream reassembles alone.
+//
+// Wire version 2 frames (spec 2.6): no common id field, one byte type, then
+// the type's own fields. ACKs name packet numbers, not stream offsets.
 
 use std::collections::BTreeMap;
 
@@ -9,38 +12,59 @@ pub const FRAME_DGRAM: u8 = 2;
 pub const FRAME_CLOSE: u8 = 3;
 pub const FRAME_PING: u8 = 4;
 
-pub const MAX_SACKS: usize = 8;
+// Largest data a STREAM frame holds; the datagram then fits 24 + 13 + 1100 + 16.
 pub const CHUNK: usize = 1100;
+// ACK ranges per frame (spec 2.6: n is 1..=16, at most 276 bytes plaintext).
+pub const MAX_ACK_RANGES: usize = 16;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FrameError {
-    Short,
-    BadType,
+    Malformed,
 }
 
+// ACK contents (spec 2.6): highest packet number received, the ticks between
+// receiving it and sending this ACK, the receiver's connection limit, and
+// newest-first inclusive ranges of received packet numbers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AckInfo {
+    pub largest: u64,
+    pub delay: u16,
+    pub max_data: u64,
+    pub ranges: Vec<(u64, u64)>, // inclusive, newest first
+}
+
+#[derive(Debug, PartialEq)]
 pub struct Frame {
     pub ftype: u8,
     pub id: u32,
     pub off: u64,
-    pub cum: u64,
-    pub sacks: Vec<(u64, u64)>, // inclusive ranges
     pub data: Vec<u8>,
+    pub ack: Option<AckInfo>,
+}
+
+// STREAM and PING demand an ACK; ACK, CLOSE and DGRAM never answer one
+// (spec 5.1).
+pub fn is_ack_eliciting(ftype: u8) -> bool {
+    ftype == FRAME_STREAM || ftype == FRAME_PING
 }
 
 pub fn encode_frame(f: &Frame) -> Vec<u8> {
     let mut v = vec![f.ftype];
-    v.extend_from_slice(&f.id.to_le_bytes());
     match f.ftype {
         FRAME_STREAM => {
+            v.extend_from_slice(&f.id.to_le_bytes());
             v.extend_from_slice(&f.off.to_le_bytes());
             v.extend_from_slice(&f.data);
         }
         FRAME_ACK => {
-            v.extend_from_slice(&f.cum.to_le_bytes());
-            v.push(f.sacks.len() as u8);
-            for (a, b) in &f.sacks {
-                v.extend_from_slice(&a.to_le_bytes());
-                v.extend_from_slice(&b.to_le_bytes());
+            let a = f.ack.as_ref().expect("an ACK frame carries its ranges");
+            v.extend_from_slice(&a.largest.to_le_bytes());
+            v.extend_from_slice(&a.delay.to_le_bytes());
+            v.extend_from_slice(&a.max_data.to_le_bytes());
+            v.push(a.ranges.len() as u8);
+            for (start, end) in &a.ranges {
+                v.extend_from_slice(&start.to_le_bytes());
+                v.extend_from_slice(&end.to_le_bytes());
             }
         }
         FRAME_DGRAM => v.extend_from_slice(&f.data),
@@ -51,45 +75,62 @@ pub fn encode_frame(f: &Frame) -> Vec<u8> {
 
 // Total decode. No panics on adversarial bytes.
 pub fn decode_frame(b: &[u8]) -> Result<Frame, FrameError> {
-    if b.len() < 5 {
-        return Err(FrameError::Short);
+    if b.is_empty() {
+        return Err(FrameError::Malformed);
     }
     let ftype = b[0];
-    let id = u32::from_le_bytes(b[1..5].try_into().unwrap());
     match ftype {
         FRAME_STREAM => {
-            if b.len() < 13 {
-                return Err(FrameError::Short);
+            // 1 type + 4 id + 8 off; empty data is rejected (spec 2.6).
+            if b.len() < 14 {
+                return Err(FrameError::Malformed);
             }
+            let id = u32::from_le_bytes(b[1..5].try_into().unwrap());
             let off = u64::from_le_bytes(b[5..13].try_into().unwrap());
-            Ok(Frame { ftype, id, off, cum: 0, sacks: vec![], data: b[13..].to_vec() })
+            Ok(Frame { ftype, id, off, data: b[13..].to_vec(), ack: None })
         }
         FRAME_ACK => {
-            if b.len() < 14 {
-                return Err(FrameError::Short);
+            if b.len() < 20 {
+                return Err(FrameError::Malformed);
             }
-            let cum = u64::from_le_bytes(b[5..13].try_into().unwrap());
-            let n = b[13] as usize;
-            if n > MAX_SACKS || b.len() != 14 + n * 16 {
-                return Err(FrameError::Short);
+            let largest = u64::from_le_bytes(b[1..9].try_into().unwrap());
+            let delay = u16::from_le_bytes(b[9..11].try_into().unwrap());
+            let max_data = u64::from_le_bytes(b[11..19].try_into().unwrap());
+            let n = b[19] as usize;
+            if n == 0 || n > MAX_ACK_RANGES || b.len() != 20 + n * 16 {
+                return Err(FrameError::Malformed);
             }
-            let mut sacks = Vec::new();
+            let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(n);
             for i in 0..n {
-                let o = 14 + i * 16;
-                let a = u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
-                let e = u64::from_le_bytes(b[o + 8..o + 16].try_into().unwrap());
-                if a <= e {
-                    sacks.push((a, e));
+                let o = 20 + i * 16;
+                let start = u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+                let end = u64::from_le_bytes(b[o + 8..o + 16].try_into().unwrap());
+                if start > end {
+                    return Err(FrameError::Malformed);
                 }
+                if i == 0 {
+                    if end != largest {
+                        return Err(FrameError::Malformed);
+                    }
+                } else if ranges[i - 1].0.checked_sub(1).map_or(true, |max_end| end >= max_end) {
+                    // Ranges are newest first and strictly separated (spec
+                    // 2.6: ranges[i].end + 1 < ranges[i-1].start), so they
+                    // never touch or overlap. A previous start of 0 leaves no
+                    // room for any older range at all.
+                    return Err(FrameError::Malformed);
+                }
+                ranges.push((start, end));
             }
-            Ok(Frame { ftype, id, off: 0, cum, sacks, data: vec![] })
+            Ok(Frame { ftype, id: 0, off: 0, data: vec![], ack: Some(AckInfo { largest, delay, max_data, ranges }) })
         }
-        FRAME_DGRAM => {
-            Ok(Frame { ftype, id, off: 0, cum: 0, sacks: vec![], data: b[5..].to_vec() })
+        FRAME_DGRAM => Ok(Frame { ftype, id: 0, off: 0, data: b[1..].to_vec(), ack: None }),
+        FRAME_CLOSE | FRAME_PING => {
+            if b.len() != 1 {
+                return Err(FrameError::Malformed);
+            }
+            Ok(Frame { ftype, id: 0, off: 0, data: vec![], ack: None })
         }
-        FRAME_CLOSE => Ok(Frame { ftype, id, off: 0, cum: 0, sacks: vec![], data: vec![] }),
-        FRAME_PING => Ok(Frame { ftype, id, off: 0, cum: 0, sacks: vec![], data: vec![] }),
-        _ => Err(FrameError::BadType),
+        _ => Err(FrameError::Malformed),
     }
 }
 
@@ -133,143 +174,66 @@ impl StreamRx {
         }
         out
     }
-
-    pub fn sacks(&self) -> Vec<(u64, u64)> {
-        let mut ranges: Vec<(u64, u64)> = Vec::new();
-        for (off, bytes) in &self.buf {
-            let start = *off;
-            let end = off.saturating_add(bytes.len() as u64).saturating_sub(1);
-            if let Some(last) = ranges.last_mut() {
-                if start <= last.1.saturating_add(1) {
-                    if end > last.1 {
-                        last.1 = end;
-                    }
-                    continue;
-                }
-            }
-            ranges.push((start, end));
-        }
-        ranges.truncate(MAX_SACKS);
-        ranges
-    }
 }
 
-// Sender side of one stream.
+// Sender side of one stream. v2: the bytes of every unacknowledged chunk,
+// and for each offset the packet number of the copy last sealed. The session
+// keeps the packet side (`SentPacket`); this keeps the bytes (spec 5.3).
 #[derive(Default)]
 pub struct StreamTx {
     pub next_off: u64,
-    in_flight: BTreeMap<u64, (Vec<u8>, u64)>, // off -> (bytes, sent_tick)
-    acked: u64,
-    sacks: Vec<(u64, u64)>,
+    pub unacked: BTreeMap<u64, Vec<u8>>, // off -> bytes, until some copy is acked
+    pub last_seq: BTreeMap<u64, u64>,    // off -> packet number of the last copy sealed
 }
 
 impl StreamTx {
     pub fn new() -> Self {
-        StreamTx { next_off: 0, in_flight: BTreeMap::new(), acked: 0, sacks: vec![] }
-    }
-
-    pub fn send(&mut self, id: u32, bytes: &[u8], tick: u64) -> Vec<Frame> {
-        let mut frames = Vec::new();
-        for chunk in bytes.chunks(CHUNK) {
-            let off = self.next_off;
-            self.next_off += chunk.len() as u64;
-            self.in_flight.insert(off, (chunk.to_vec(), tick));
-            frames.push(mk_stream(id, off, chunk));
-        }
-        frames
+        StreamTx { next_off: 0, unacked: BTreeMap::new(), last_seq: BTreeMap::new() }
     }
 
     // Arm one queued chunk at its already-assigned offset and return the
     // frame for its first transmission.
-    pub fn start(&mut self, id: u32, off: u64, chunk: Vec<u8>, now: u64) -> Frame {
-        let f = mk_stream(id, off, &chunk);
-        self.in_flight.insert(off, (chunk, now));
+    pub fn start(&mut self, off: u64, chunk: Vec<u8>) -> Frame {
+        let f = mk_stream(off, &chunk);
+        self.unacked.insert(off, chunk);
         f
     }
 
-    fn covered(&self, off: u64, end: u64) -> bool {
-        if end < self.acked {
-            return true;
-        }
-        self.sacks.iter().any(|(a, b)| *a <= off && end <= *b)
+    // The frame for a retransmission of a chunk still held: same bytes, same
+    // offset; the session gives it a new packet number as it seals.
+    pub fn retransmit_frame(&self, off: u64) -> Option<Frame> {
+        let bytes = self.unacked.get(&off)?;
+        Some(mk_stream(off, bytes))
     }
 
-    pub fn on_ack(&mut self, cum: u64, sacks: &[(u64, u64)]) {
-        self.acked = self.acked.max(cum);
-        self.sacks = sacks.to_vec();
-        let drop: Vec<u64> = self
-            .in_flight
-            .iter()
-            .filter(|(off, (bytes, _))| self.covered(**off, **off + bytes.len() as u64 - 1))
-            .map(|(off, _)| *off)
-            .collect();
-        for off in drop {
-            self.in_flight.remove(&off);
-        }
+    pub fn note_seq(&mut self, off: u64, seq: u64) {
+        self.last_seq.insert(off, seq);
+    }
+
+    pub fn chunk(&self, off: u64) -> Option<&Vec<u8>> {
+        self.unacked.get(&off)
+    }
+
+    // An acknowledged copy retires the bytes (spec 5.4 step 2).
+    pub fn remove_chunk(&mut self, off: u64) -> bool {
+        self.unacked.remove(&off).is_some()
     }
 
     pub fn pending(&self) -> usize {
-        self.in_flight.len()
-    }
-
-    pub fn oldest_sent(&self) -> Option<u64> {
-        self.in_flight.values().map(|(_, t)| *t).min()
-    }
-
-    // Retransmit on timer: in-flight chunks older than timeout.
-    pub fn timeout(&mut self, id: u32, now: u64, timeout: u64) -> Vec<Frame> {
-        let mut frames = Vec::new();
-        for (off, (bytes, sent)) in self.in_flight.iter_mut() {
-            if *sent + timeout < now {
-                *sent = now;
-                frames.push(mk_stream(id, *off, bytes));
-            }
-        }
-        frames
-    }
-
-    // Retransmit on gap: peer reported bytes past a hole we still hold.
-    // A chunk is re-sent at most once per `interval` ticks; otherwise ACKs
-    // of our own retransmits re-fire the same hole and the traffic explodes.
-    pub fn gap_retransmit_spaced(&mut self, id: u32, now: u64, interval: u64) -> Vec<Frame> {
-        let holes: Vec<(u64, Vec<u8>)> = self
-            .in_flight
-            .iter()
-            .filter(|(off, (bytes, sent))| {
-                let end = **off + bytes.len() as u64 - 1;
-                now >= *sent + interval
-                    && !self.covered(**off, end)
-                    && (self.sacks.iter().any(|(a, _)| *a > end) || self.acked > end + 1)
-            })
-            .map(|(off, (bytes, _))| (*off, bytes.clone()))
-            .collect();
-        let mut frames = Vec::new();
-        for (off, bytes) in holes {
-            if let Some((_, sent)) = self.in_flight.get_mut(&off) {
-                *sent = now; // restart the timer for this chunk, never disable it
-            }
-            frames.push(mk_stream(id, off, &bytes));
-        }
-        frames
-    }
-
-    // The once-per-tick form, kept for the in-memory lab where one tick is
-    // one pump round.
-    pub fn gap_retransmit(&mut self, id: u32, now: u64) -> Vec<Frame> {
-        self.gap_retransmit_spaced(id, now, 1)
+        self.unacked.len()
     }
 }
 
-fn mk_stream(id: u32, off: u64, bytes: &[u8]) -> Frame {
-    Frame { ftype: FRAME_STREAM, id, off, cum: 0, sacks: vec![], data: bytes.to_vec() }
+// A STREAM frame at `off`; the caller sets the stream id.
+pub fn mk_stream(off: u64, bytes: &[u8]) -> Frame {
+    Frame { ftype: FRAME_STREAM, id: 0, off, data: bytes.to_vec(), ack: None }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn reassembly_under_loss_reorder_and_sack() {
+    fn reassembly_under_loss_and_reorder() {
         let mut rx = StreamRx::default();
         // chunks 0..5, delivered: 0,2,3,1,5,4 (loss then reorder)
         let chunks: Vec<Vec<u8>> = (0..6).map(|i| vec![i as u8; 10]).collect();
@@ -280,8 +244,7 @@ mod tests {
         // filling the hole releases 1, 2 and 3 contiguously
         assert_eq!(out, [&chunks[1][..], &chunks[2][..], &chunks[3][..]].concat());
         assert_eq!(rx.expected, 40);
-        let sacks = rx.sacks();
-        assert_eq!(sacks, vec![]); // buffer drained: cum carries the truth now
+        assert_eq!(rx.buffered(), 0); // buffer drained: nothing left to report
         rx.put(40, &chunks[4]);
         let out = rx.put(50, &chunks[5]);
         assert_eq!(rx.expected, 60);
@@ -300,32 +263,133 @@ mod tests {
         assert_eq!(rx.buffered(), 0);
     }
 
-    #[test]
-    fn tx_ack_and_gap_retransmit() {
-        let mut tx = StreamTx::new();
-        let frames = tx.send(1, &[7u8; 3300], 0); // 3 chunks
-        assert_eq!(frames.len(), 3);
-        // receiver got 0 and 2, gap at 1: cum=1100, sack (2200,3299)
-        tx.on_ack(1100, &[(2200, 3299)]);
-        let holes = tx.gap_retransmit(1, 5);
-        assert_eq!(holes.len(), 1);
-        assert_eq!(holes[0].off, 1100);
-        // same tick: an ACK of our own retransmit must not re-fire the hole
-        assert!(tx.gap_retransmit(1, 5).is_empty());
-        // ack covers everything
-        tx.on_ack(3300, &[]);
-        assert_eq!(tx.pending(), 0);
+    // ---- v2 frame codec ----
+
+    fn ack(largest: u64, delay: u16, max_data: u64, ranges: Vec<(u64, u64)>) -> Frame {
+        Frame { ftype: FRAME_ACK, id: 0, off: 0, data: vec![], ack: Some(AckInfo { largest, delay, max_data, ranges }) }
     }
 
     #[test]
-    fn timeout_retransmits_stale() {
+    fn ack_round_trip() {
+        let f = ack(11, 7, 1 << 20, vec![(11, 11), (7, 9), (0, 4)]);
+        let b = encode_frame(&f);
+        assert_eq!(b.len(), 20 + 3 * 16);
+        assert_eq!(b[0], FRAME_ACK);
+        let d = decode_frame(&b).expect("a well-formed ACK decodes");
+        assert_eq!(d.ftype, FRAME_ACK);
+        let a = d.ack.expect("the decoded frame carries its ranges");
+        assert_eq!(a.largest, 11);
+        assert_eq!(a.delay, 7);
+        assert_eq!(a.max_data, 1 << 20);
+        assert_eq!(a.ranges, vec![(11, 11), (7, 9), (0, 4)]);
+    }
+
+    #[test]
+    fn ack_decode_rejects_each_malformed_case() {
+        // One valid ACK (largest 11, ranges [(11,11),(7,9),(0,4)]), then
+        // exactly one rule broken at a time (spec 2.6 validity).
+        let good = encode_frame(&ack(11, 0, 1 << 20, vec![(11, 11), (7, 9), (0, 4)]));
+        let mut b = good.clone();
+        b[19] = 0; // n = 0
+        b.truncate(20);
+        assert_eq!(decode_frame(&b), Err(FrameError::Malformed), "n = 0");
+        let mut b = good.clone();
+        b[19] = 17; // n = 17
+        assert_eq!(decode_frame(&b), Err(FrameError::Malformed), "n = 17");
+        // start > end in range 1: (9,7)
+        let mut b = good.clone();
+        b[36..44].copy_from_slice(&9u64.to_le_bytes());
+        b[44..52].copy_from_slice(&7u64.to_le_bytes());
+        assert_eq!(decode_frame(&b), Err(FrameError::Malformed), "start > end");
+        // ranges ascending: range 2 moved before range 1 -> [(11,11),(0,4),(7,9)]
+        let mut b = good.clone();
+        b[36..52].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]);
+        b[52..68].copy_from_slice(&[7, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(decode_frame(&b), Err(FrameError::Malformed), "ranges ascending");
+        // ranges touching (gap 0): range 1 = (10,10) touches (11,11)
+        let mut b = good.clone();
+        b[36..44].copy_from_slice(&10u64.to_le_bytes());
+        b[44..52].copy_from_slice(&10u64.to_le_bytes());
+        assert_eq!(decode_frame(&b), Err(FrameError::Malformed), "ranges touching");
+        // overlap: range 1 = (6,12) crosses (11,11)
+        let mut b = good.clone();
+        b[36..44].copy_from_slice(&6u64.to_le_bytes());
+        b[44..52].copy_from_slice(&12u64.to_le_bytes());
+        assert_eq!(decode_frame(&b), Err(FrameError::Malformed), "overlap");
+        // ranges[0].end != largest: range 0 = (11,10)
+        let mut b = good.clone();
+        b[28..36].copy_from_slice(&10u64.to_le_bytes());
+        assert_eq!(decode_frame(&b), Err(FrameError::Malformed), "first end != largest");
+        // trailing byte
+        let mut b = good.clone();
+        b.push(0);
+        assert_eq!(decode_frame(&b), Err(FrameError::Malformed), "trailing byte");
+        // truncated range
+        assert_eq!(decode_frame(&good[..20 + 2 * 16 + 7]), Err(FrameError::Malformed), "truncated range");
+        // a short header is malformed too
+        assert_eq!(decode_frame(&[FRAME_ACK, 1, 2, 3]), Err(FrameError::Malformed), "short ACK");
+    }
+
+    #[test]
+    fn stream_frame_layout_is_exact() {
+        // Byte-for-byte against spec 2.6: 00 | stream_id u32 | offset u64 | data.
+        let f = Frame { ftype: FRAME_STREAM, id: 0x0B00_0001, off: 0x0102_0304_0506_0708, data: vec![0xAA, 0xBB], ack: None };
+        let b = encode_frame(&f);
+        assert_eq!(
+            b,
+            vec![0x00, 0x01, 0x00, 0x00, 0x0B, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0xAA, 0xBB]
+        );
+        let d = decode_frame(&b).expect("the layout decodes back");
+        assert_eq!(d.id, 0x0B00_0001);
+        assert_eq!(d.off, 0x0102_0304_0506_0708);
+        assert_eq!(d.data, vec![0xAA, 0xBB]);
+        // Empty data is rejected.
+        let empty = encode_frame(&Frame { ftype: FRAME_STREAM, id: 1, off: 0, data: vec![], ack: None });
+        assert_eq!(decode_frame(&empty), Err(FrameError::Malformed), "empty STREAM data");
+        assert!(is_ack_eliciting(FRAME_STREAM));
+    }
+
+    #[test]
+    fn ping_close_dgram_layouts() {
+        let p = encode_frame(&Frame { ftype: FRAME_PING, id: 0, off: 0, data: vec![], ack: None });
+        assert_eq!(p, vec![0x04]);
+        let d = decode_frame(&p).expect("PING decodes");
+        assert_eq!(d.ftype, FRAME_PING);
+        assert!(is_ack_eliciting(FRAME_PING));
+        assert_eq!(decode_frame(&[0x04, 0x00]), Err(FrameError::Malformed), "PING is one byte");
+
+        let c = encode_frame(&Frame { ftype: FRAME_CLOSE, id: 0, off: 0, data: vec![], ack: None });
+        assert_eq!(c, vec![0x03]);
+        assert_eq!(decode_frame(&c).expect("CLOSE decodes").ftype, FRAME_CLOSE);
+        assert_eq!(decode_frame(&[0x03, 0x01]), Err(FrameError::Malformed), "CLOSE is one byte");
+
+        let g = encode_frame(&Frame { ftype: FRAME_DGRAM, id: 0, off: 0, data: vec![7, 8], ack: None });
+        assert_eq!(g, vec![0x02, 7, 8]);
+        let d = decode_frame(&g).expect("DGRAM decodes");
+        assert_eq!(d.data, vec![7, 8]);
+        assert!(!is_ack_eliciting(FRAME_DGRAM));
+        // An empty DGRAM (just the type byte) decodes.
+        assert_eq!(decode_frame(&[0x02]).expect("empty DGRAM").data, Vec::<u8>::new());
+        // Unknown types are malformed.
+        assert_eq!(decode_frame(&[9, 1, 2, 3, 4]), Err(FrameError::Malformed), "unknown type");
+        assert_eq!(decode_frame(&[]), Err(FrameError::Malformed), "empty frame");
+    }
+
+    #[test]
+    fn tx_holds_unacked_chunks_until_a_copy_is_acked() {
         let mut tx = StreamTx::new();
-        tx.send(1, &[9u8; 1100], 0);
-        tx.on_ack(0, &[]); // nothing acked
-        let f = tx.timeout(1, 10, 3);
-        assert_eq!(f.len(), 1);
-        let again = tx.timeout(1, 11, 3); // just refreshed
-        assert!(again.is_empty());
+        let f = tx.start(0, vec![1u8; 10]);
+        assert_eq!(f.off, 0);
+        assert_eq!(f.data.len(), 10);
+        assert_eq!(tx.next_off, 0); // offsets are assigned by the session queue
+        assert_eq!(tx.pending(), 1);
+        let retx = tx.retransmit_frame(0).expect("the held bytes retransmit");
+        assert_eq!(retx.data, vec![1u8; 10]);
+        assert!(tx.retransmit_frame(99).is_none(), "no bytes for a stranger offset");
+        assert!(tx.remove_chunk(0), "an acked copy retires the bytes");
+        assert!(!tx.remove_chunk(0), "twice reports nothing left");
+        assert_eq!(tx.pending(), 0);
+        assert!(tx.retransmit_frame(0).is_none());
     }
 
     #[test]
@@ -347,73 +411,6 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tail_tests {
-    use super::*;
-
-    #[test]
-    fn gap_retransmit_does_not_disable_the_timer() {
-        let mut tx = StreamTx::new();
-        tx.send(1, &[5u8; 100], 0);
-        tx.send(1, &[6u8; 60], 0);
-        // peer got everything except the tail: sack beyond? tail is last: only timer sees it.
-        let t1 = tx.timeout(1, 10, 3);
-        assert_eq!(t1.len(), 2);
-        // now a gap case: sack beyond chunk 0
-        tx.on_ack(0, &[(100, 159)]);
-        let g = tx.gap_retransmit(1, 11);
-        assert_eq!(g.len(), 1); // chunk 0 retransmitted (sack starts past its end)
-        // timer must still be able to fire for everything unacked
-        let t2 = tx.timeout(1, 30, 3);
-        assert_eq!(t2.len(), 1); // chunk 1 was sack-covered and dropped; chunk 0 keeps retrying
-    }
-
-    #[test]
-    fn gap_interval_spaces_retransmits() {
-        let mut tx = StreamTx::new();
-        tx.send(1, &[5u8; 100], 0);
-        tx.send(1, &[6u8; 60], 0);
-        tx.on_ack(0, &[(100, 159)]);
-        // Interval 20: the hole opens with a retransmit at tick 100.
-        let g = tx.gap_retransmit_spaced(1, 100, 20);
-        assert_eq!(g.len(), 1);
-        assert_eq!(g[0].off, 0);
-        for t in 101..=119 {
-            assert!(
-                tx.gap_retransmit_spaced(1, t, 20).is_empty(),
-                "tick {t} is inside the 20-tick interval: no re-send"
-            );
-        }
-        let g = tx.gap_retransmit_spaced(1, 120, 20);
-        assert_eq!(g.len(), 1, "tick 120 is 20 ticks after tick 100: re-send");
-        // Interval 1: the tick after the retransmit already re-sends.
-        let mut tx = StreamTx::new();
-        tx.send(1, &[5u8; 100], 0);
-        tx.send(1, &[6u8; 60], 0);
-        tx.on_ack(0, &[(100, 159)]);
-        assert_eq!(tx.gap_retransmit_spaced(1, 100, 1).len(), 1);
-        assert_eq!(tx.gap_retransmit_spaced(1, 101, 1).len(), 1, "interval 1 re-sends at tick 101");
-    }
-
-    #[test]
-    fn gap_retransmit_fires_at_most_once_per_tick() {
-        let mut tx = StreamTx::new();
-        tx.send(1, &[5u8; 100], 0);
-        tx.send(1, &[6u8; 60], 0);
-        tx.on_ack(0, &[(100, 159)]);
-        // ACK storm: every ACK of the retransmit lands in the same tick
-        let g1 = tx.gap_retransmit(1, 11);
-        assert_eq!(g1.len(), 1);
-        for _ in 0..100 {
-            assert!(tx.gap_retransmit(1, 11).is_empty());
-        }
-        // next tick may retry once
-        let g2 = tx.gap_retransmit(1, 12);
-        assert_eq!(g2.len(), 1);
-        assert!(tx.gap_retransmit(1, 12).is_empty());
-    }
-}
-
-#[cfg(test)]
 mod offset_tests {
     use super::*;
 
@@ -424,12 +421,5 @@ mod offset_tests {
         assert_eq!(rx.buffered(), 0);
         assert_eq!(rx.put(u64::MAX - 1, &[1, 2, 3]), Vec::<u8>::new());
         assert_eq!(rx.buffered(), 0);
-    }
-
-    #[test]
-    fn sacks_of_a_chunk_at_the_top_of_the_range_do_not_panic() {
-        let mut rx = StreamRx::default();
-        rx.put(u64::MAX - 10, &[1u8; 5]);
-        let _ = rx.sacks();
     }
 }

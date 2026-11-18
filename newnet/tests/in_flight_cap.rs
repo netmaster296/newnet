@@ -56,7 +56,9 @@ fn acks_release_the_rest_and_every_byte_arrives() {
     let (conn, _) = open(&mut a, &mut b, 2);
     let want = chunk_pattern(3000);
     let mut batch = a.send_bytes(conn, 1, &want, 0);
-    let mut t = 1u64;
+    // Bob spent his one ACK of tick 1 on the handshake PING; the flood's
+    // first ACK can only come the next tick (spec 5.2 R5).
+    let mut t = 2u64;
     while !batch.is_empty() {
         let mut from_b = Vec::new();
         for p in &batch {
@@ -90,7 +92,11 @@ fn reordering_inside_the_cap_never_trips_the_replay_window() {
     let hs1 = complete_cookie_round(&mut a, &mut b, hs1, ADDR_ANY);
     for o in b.on_datagram(&hs1, 0) {
         for c in a.on_datagram(&o, 0) {
-            b.on_datagram(&c, 0);
+            for d in b.on_datagram(&c, 0) {
+                // Deliver Bob's ACK too: until it lands, Alice's confirming
+                // PING still occupies a slot in her in-flight budget.
+                a.on_datagram(&d, 0);
+            }
         }
     }
     assert!(a.is_open(conn) && b.is_open(conn));
@@ -116,6 +122,11 @@ fn reordering_inside_the_cap_never_trips_the_replay_window() {
         }
         for (_, o) in a.tick_sessions(hub.tick, 3) {
             hub.send(0, &o);
+        }
+        // Bob must tick too: the tail ACK that frees Alice's last chunks is
+        // owed by the deadline rule, and only a tick can pay it.
+        for (_, o) in b.tick_sessions(hub.tick, 3) {
+            hub.send(1, &o);
         }
         rounds += 1;
         if b.sessions[&conn].delivered.get(&1).map(|v| v.len()).unwrap_or(0) >= want.len() {

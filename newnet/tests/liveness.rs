@@ -1,5 +1,5 @@
-// Initiator liveness: the PING that follows the handshake is a request with
-// a reply, it is resent a bounded number of times, and a session whose peer
+// Initiator liveness: the PING that follows the handshake is answered with
+// an ACK, it is resent a bounded number of times, and a session whose peer
 // never confirms is dropped instead of kept alive by a dead initiator.
 
 use newnet::crypto::PeerRecord;
@@ -38,7 +38,7 @@ fn the_responder_answers_the_ping_and_the_initiator_is_confirmed() {
 }
 
 #[test]
-fn a_reply_is_never_answered() {
+fn a_ping_is_answered_with_an_ack_and_the_ack_draws_nothing() {
     let (mut a, mut b) = pair();
     let (conn, hs1) = a.connect_at("bob", None, 0).unwrap();
     let hs1 = complete_cookie_round(&mut a, &mut b, hs1, ADDR_ANY);
@@ -50,9 +50,11 @@ fn a_reply_is_never_answered() {
     assert_eq!(reply.len(), 1);
     assert!(a.on_datagram(&reply[0], 0).is_empty());
     let pong = b
-        .send_frame(conn, &Frame { ftype: newnet::streams::FRAME_PING, id: 1, off: 0, cum: 0, sacks: vec![], data: vec![] })
+        .send_frame(conn, &Frame { ftype: newnet::streams::FRAME_PING, id: 0, off: 0, data: vec![], ack: None })
         .unwrap();
-    assert!(a.on_datagram(&pong, 0).is_empty(), "a PING reply is never answered");
+    let reply = a.on_datagram(&pong, 1);
+    assert_eq!(reply.len(), 1, "a PING is answered with one ACK");
+    assert!(b.on_datagram(&reply[0], 1).is_empty(), "that ACK draws no answer of its own");
 }
 
 #[test]

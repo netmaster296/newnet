@@ -38,7 +38,7 @@ fn open(a: &mut Node, b: &mut Node, eph: u8) -> u64 {
 }
 
 fn dgram(a: &mut Node, conn: u64, n: u8) -> Vec<u8> {
-    a.send_frame(conn, &Frame { ftype: newnet::streams::FRAME_DGRAM, id: 0, off: 0, cum: 0, sacks: vec![], data: vec![n] }).unwrap()
+    a.send_frame(conn, &Frame { ftype: newnet::streams::FRAME_DGRAM, id: 0, off: 0, ack: None, data: vec![n] }).unwrap()
 }
 
 #[test]

@@ -570,7 +570,7 @@ impl Node {
         s.peer_addr = if from == ADDR_ANY { removed.to } else { from };
         s.peer_name = removed.peer.clone();
         s.note_heard(tick);
-        let ping = s.seal_frame(&Frame { ftype: crate::streams::FRAME_PING, id: 0, off: 0, cum: 0, sacks: vec![], data: vec![] });
+        let ping = s.seal_frame(&Frame { ftype: crate::streams::FRAME_PING, id: 0, off: 0, data: vec![], ack: None }, tick);
         s.note_ping_sent(tick);
         self.logs.push(format!("handshake open conn={conn} transcript={}", hex::encode(s.transcript)));
         self.sessions.insert(conn, s);
@@ -582,7 +582,7 @@ impl Node {
         let conn = pkt.header.conn_id;
         if self.sessions.contains_key(&conn) {
             let s = self.sessions.get_mut(&conn).unwrap();
-            let pt = match s.open_data(&pkt) {
+            let pt = match s.open_data(&pkt, tick) {
                 Ok(p) => p,
                 Err(SessionError::BadTag) => {
                     self.stats.data_badtag += 1;
@@ -608,7 +608,7 @@ impl Node {
             // while the proof fails.
             let mut s = Session::from_split(conn, &half.keys, false);
             s.set_gap_interval(self.gap_interval);
-            let pt = match s.open_data(&pkt) {
+            let pt = match s.open_data(&pkt, tick) {
                 Ok(p) => p,
                 Err(_) => {
                     self.stats.data_badtag += 1;
@@ -642,11 +642,15 @@ impl Node {
         self.stats.data_ok += 1;
         let s = self.sessions.get_mut(&conn).unwrap();
         s.note_heard(tick);
-        let replies = match s.on_frame(&pt, tick) {
+        let mut replies = match s.on_frame(&pt, tick) {
             Ok(v) => v,
             Err(_) => return vec![],
         };
-        let out: Vec<Vec<u8>> = replies.iter().map(|f| s.seal_frame(f)).collect();
+        // The ACK this side owes travels back in the same round (spec 5.2).
+        if let Some(a) = s.take_ack(tick) {
+            replies.push(a);
+        }
+        let out: Vec<Vec<u8>> = replies.iter().map(|f| s.seal_frame(f, tick)).collect();
         if s.state == crate::session::State::Closed {
             self.sessions.remove(&conn);
             self.logs.push(format!("session closed conn={conn} (CLOSE frame)"));
@@ -711,7 +715,8 @@ impl Node {
     }
 
     pub fn send_frame(&mut self, conn: u64, f: &Frame) -> Option<Vec<u8>> {
-        self.sessions.get_mut(&conn).map(|s| s.seal_frame(f))
+        let now = self.last_tick;
+        self.sessions.get_mut(&conn).map(|s| s.seal_frame(f, now))
     }
 
     // Send one typed message over a reliable stream inside the session.
@@ -720,8 +725,9 @@ impl Node {
             Some(s) => s,
             None => return vec![],
         };
-        let frames = s.queue_stream_bytes(stream, &content::put(m), 0);
-        frames.iter().map(|f| s.seal_frame(f)).collect()
+        let now = self.last_tick;
+        let frames = s.queue_stream_bytes(stream, &content::put(m), now);
+        frames.iter().map(|f| s.seal_frame(f, now)).collect()
     }
 
     // Raw bytes onto a reliable stream (legacy adapter path, no framing).
@@ -731,7 +737,7 @@ impl Node {
             None => return vec![],
         };
         let frames = s.queue_stream_bytes(stream, bytes, tick);
-        frames.iter().map(|f| s.seal_frame(f)).collect()
+        frames.iter().map(|f| s.seal_frame(f, tick)).collect()
     }
 
     pub fn take_stream_bytes(&mut self, conn: u64, stream: u32) -> Vec<u8> {
@@ -815,9 +821,13 @@ impl Node {
             self.logs.push(format!("session idle conn={conn}: nothing heard for {IDLE_TTL} ticks"));
         }
         for (conn, s) in self.sessions.iter_mut() {
-            let frames = s.tick_timeouts(now, timeout);
+            let mut frames = s.tick_timeouts(now, timeout);
+            // Silence also gets its turn to pay an ACK debt (spec 5.2).
+            if let Some(a) = s.take_ack(now) {
+                frames.push(a);
+            }
             for f in &frames {
-                out.push((*conn, s.seal_frame(f)));
+                out.push((*conn, s.seal_frame(f, now)));
             }
         }
         // Sessions whose peer never answered the liveness PING are dead.
@@ -837,8 +847,9 @@ impl Node {
 
     // Send CLOSE and free local state.
     pub fn close(&mut self, conn: u64) -> Option<Vec<u8>> {
-        let f = Frame { ftype: crate::streams::FRAME_CLOSE, id: 0, off: 0, cum: 0, sacks: vec![], data: vec![] };
-        let bytes = self.sessions.get_mut(&conn).map(|s| s.seal_frame(&f));
+        let f = Frame { ftype: crate::streams::FRAME_CLOSE, id: 0, off: 0, data: vec![], ack: None };
+        let now = self.last_tick;
+        let bytes = self.sessions.get_mut(&conn).map(|s| s.seal_frame(&f, now));
         self.sessions.remove(&conn);
         self.pending_init.remove(&conn);
         self.half_open.remove(&conn);

@@ -165,7 +165,7 @@ fn initiator_session(conn: u64, k1: [u8; 32], k2: [u8; 32]) -> Session {
 }
 
 fn stream_frame(data: &[u8]) -> Frame {
-    Frame { ftype: streams::FRAME_STREAM, id: 1, off: 0, cum: 0, sacks: vec![], data: data.to_vec() }
+    Frame { ftype: streams::FRAME_STREAM, id: 1, off: 0, data: data.to_vec(), ack: None }
 }
 
 // ---- header and lifecycle ----
@@ -377,7 +377,7 @@ fn an_independent_noise_ik_initiator_interoperates() {
     let re: [u8; 32] = m2[..32].try_into().unwrap();
     let (ok, k1, k2) = mini::finish(st, &m2, &dh(&e, &re), &dh(&sa, &re));
     assert!(ok, "message 2 authenticates under independently derived keys");
-    b.on_datagram(&initiator_session(conn, k1, k2).seal_frame(&stream_frame(b"hello bob")), 1);
+    b.on_datagram(&initiator_session(conn, k1, k2).seal_frame(&stream_frame(b"hello bob"), 1), 1);
     assert!(b.is_open(conn));
     assert_eq!(b.take_stream_bytes(conn, 1), b"hello bob".to_vec());
 }
@@ -405,7 +405,7 @@ fn bobs_static_key_alone_must_not_let_anyone_be_alice() {
     for (i, se) in guesses.iter().enumerate() {
         let (ok, k1, k2) = mini::finish(st.clone(), &m2, &ee, se);
         assert!(!ok, "guess {i} authenticated message 2");
-        b.on_datagram(&initiator_session(conn, k1, k2).seal_frame(&stream_frame(b"i am alice")), 1);
+        b.on_datagram(&initiator_session(conn, k1, k2).seal_frame(&stream_frame(b"i am alice"), 1), 1);
         assert!(!b.is_open(conn), "guess {i} opened a session in Alice's name");
         assert!(b.take_stream_bytes(conn, 1).is_empty());
     }
@@ -431,7 +431,7 @@ fn both_static_keys_do_not_open_a_recorded_session() {
     let re: [u8; 32] = m2[..32].try_into().unwrap();
     let (ok, k1, k2) = mini::finish(st, &m2, &dh(&e, &re), &dh(&sa, &re));
     assert!(ok);
-    b.on_datagram(&initiator_session(conn, k1, k2).seal_frame(&stream_frame(b"real")), 1);
+    b.on_datagram(&initiator_session(conn, k1, k2).seal_frame(&stream_frame(b"real"), 1), 1);
     assert_eq!(b.take_stream_bytes(conn, 1), b"real".to_vec());
 
     // Eve: both static private keys, no ephemeral. She can rebuild message 1
@@ -445,8 +445,8 @@ fn both_static_keys_do_not_open_a_recorded_session() {
         let (ok, k1, k2) = mini::finish(st.clone(), &m2, ee, &se);
         assert!(!ok, "guess {i} authenticated message 2 without an ephemeral");
         let mut eve = initiator_session(conn, k1, k2);
-        eve.seal_frame(&stream_frame(b"skip seq 0"));
-        b.on_datagram(&eve.seal_frame(&stream_frame(b"eve")), 2);
+        eve.seal_frame(&stream_frame(b"skip seq 0"), 2);
+        b.on_datagram(&eve.seal_frame(&stream_frame(b"eve"), 2), 2);
         assert!(b.take_stream_bytes(conn, 1).is_empty(), "guess {i} was accepted");
     }
     assert_eq!(b.stats.data_badtag - before, guesses.len() as u64);
