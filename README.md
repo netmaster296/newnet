@@ -1,5 +1,7 @@
 # newnet
 
+[![CI](https://github.com/netmaster296/newnet/actions/workflows/ci.yml/badge.svg)](https://github.com/netmaster296/newnet/actions/workflows/ci.yml)
+
 An identity-first secure session layer, as a proof of concept in Rust.
 
 Peers are known by their keys, not their addresses. Everything on the wire is encrypted and authenticated, and existing protocols ride inside unchanged, with no fallback to cleartext.
