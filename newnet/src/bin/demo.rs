@@ -40,6 +40,18 @@ fn open_to(hub: &mut Hub, nodes: &mut [Node], i: usize, name: &str, tries: usize
 }
 
 fn pump(hub: &mut Hub, nodes: &mut [Node], max_rounds: usize) -> usize {
+    pump_timeout(hub, nodes, max_rounds, 3)
+}
+
+fn pump_timeout(hub: &mut Hub, nodes: &mut [Node], max_rounds: usize, timeout: u64) -> usize {
+    pump_with_service(hub, nodes, max_rounds, &mut |_| Vec::new(), timeout)
+}
+
+// The traffic show with a service hook: every settled round, before the
+// quiet-stop decision, the hook's node runs its application step (the
+// registry answers resolves). A request that took a retransmit to arrive
+// is still answered in the same pump.
+fn pump_with_service(hub: &mut Hub, nodes: &mut [Node], max_rounds: usize, service: &mut dyn FnMut(&mut [Node]) -> Vec<(usize, Vec<u8>)>, timeout: u64) -> usize {
     let mut rounds = 0;
     for _ in 0..max_rounds {
         hub.step();
@@ -59,14 +71,24 @@ fn pump(hub: &mut Hub, nodes: &mut [Node], max_rounds: usize) -> usize {
         }
         // retransmit timers
         for i in 0..nodes.len() {
-            let outs = nodes[i].tick_sessions(hub.tick, 3);
+            let outs = nodes[i].tick_sessions(hub.tick, timeout);
             for (_, o) in outs {
                 hub.send(i, &o);
                 any = true;
             }
         }
+        // application service step: traffic it produces keeps the pump alive
+        for (i, o) in service(nodes) {
+            hub.send(i, &o);
+            any = true;
+        }
         rounds += 1;
-        if !any {
+        // In v2 an unacknowledged packet promises future timer output up to
+        // `timeout` ticks ahead, so a quiet round does not end the transfer:
+        // keep pumping while any session still tracks sent packets or holds
+        // queued bytes.
+        let pending = nodes.iter().any(|n| n.sessions.values().any(|s| s.in_flight_total() > 0 || s.queued_chunks() > 0));
+        if !any && !pending {
             break;
         }
     }
@@ -125,12 +147,11 @@ fn main() {
             hub.send(i, &o);
         }
     }
-    pump(&mut hub, &mut nodes, 20);
-    let routs = node::pump_registry(&mut nodes[REG], NOW);
-    for (_, o) in routs {
-        hub.send(REG, &o);
-    }
-    pump(&mut hub, &mut nodes, 20);
+    // The registry answers resolves as part of the pump: a request whose
+    // copy took a retransmit to arrive is still answered the round it lands.
+    pump_with_service(&mut hub, &mut nodes, 40, &mut |nodes| {
+        node::pump_registry(&mut nodes[REG], NOW).into_iter().map(|(_, o)| (REG, o)).collect()
+    }, 3);
     for (i, name) in [(ALICE, "bob.example"), (BOB, "alice.example")] {
         let conn = reg_sessions.iter().find(|(n, _)| *n == i).unwrap().1;
         let mut got = None;
@@ -196,7 +217,7 @@ fn main() {
     for i in 0..20u32 {
         let m = format!("dg-{i}-{}", hex::encode(rng.bytes(8))).into_bytes();
         dg_msgs.push(m.clone());
-        if let Some(o) = a_dg.send(&mut nodes[ALICE], &m) {
+        if let Some(o) = a_dg.send(&mut nodes[ALICE], &m, hub.tick) {
             hub.send(ALICE, &o);
         }
     }
@@ -246,7 +267,7 @@ fn main() {
             hub.send(ALICE, &o);
         }
     }
-    let rounds = pump(&mut hub, &mut nodes, 2000);
+    let rounds = pump_timeout(&mut hub, &mut nodes, 2000, 20);
     let alice_next = nodes[ALICE].sessions[&ab_conn].tx_streams.get(&4).map(|t| t.next_off).unwrap_or(0);
     let bob_exp = nodes[BOB].sessions[&bob_conn].rx_streams.get(&4).map(|r| r.expected).unwrap_or(0);
     println!("  video offsets: alice sent {alice_next}, bob delivered {bob_exp}");

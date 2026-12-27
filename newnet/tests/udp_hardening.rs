@@ -186,6 +186,12 @@ fn sends_are_paced_by_time_not_by_poll_calls() {
     let (mut a, mut b) = pair_with_b_capacity(4096);
     let conn = a.connect("bob", b.local_addr()).unwrap();
     pump(&mut a, &mut b, |a, b| a.node.is_open(conn) && b.node.is_open(conn), 10);
+    // Let Bob's ACK for the handshake PING reach Alice: until it does, that
+    // PING occupies one slot of her in-flight budget.
+    for _ in 0..10 {
+        a.poll().unwrap();
+        b.poll().unwrap();
+    }
 
     let data: Vec<u8> = (0..5_000_000u64).map(|i| (i.wrapping_mul(31).wrapping_add(i / 1000)) as u8).collect();
     a.send_bytes(conn, 1, &data);
@@ -247,7 +253,7 @@ fn open_mem(a: &mut Node, b: &mut Node, eph: u8) -> u64 {
 fn a_far_ahead_stream_offset_is_refused() {
     let (mut a, mut b) = mem_pair();
     let conn = open_mem(&mut a, &mut b, 7);
-    let frame = Frame { ftype: FRAME_STREAM, id: 1, off: 1 << 40, cum: 0, sacks: vec![], data: vec![9] };
+    let frame = Frame { ftype: FRAME_STREAM, id: 1, off: 1 << 40, ack: None, data: vec![9] };
     let dgram = a.send_frame(conn, &frame).expect("an open session seals the frame");
     let replies = b.on_datagram(&dgram, 2);
     assert!(replies.is_empty(), "a refused frame must come back with no datagram");

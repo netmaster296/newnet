@@ -46,11 +46,11 @@ impl DatagramAdapter {
     pub fn new(conn: u64) -> DatagramAdapter {
         DatagramAdapter { conn }
     }
-    pub fn send(&mut self, node: &mut Node, msg: &[u8]) -> Option<Vec<u8>> {
+    pub fn send(&mut self, node: &mut Node, msg: &[u8], now: u64) -> Option<Vec<u8>> {
         node
             .sessions
             .get_mut(&self.conn)
-            .and_then(|s| datagrams::send_datagram(s, msg))
+            .and_then(|s| datagrams::send_datagram(s, msg, now))
     }
     pub fn recv(&mut self, node: &mut Node) -> Vec<Vec<u8>> {
         match node.sessions.get_mut(&self.conn) {

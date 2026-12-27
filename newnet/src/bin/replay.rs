@@ -376,7 +376,7 @@ fn main() {
             println!("  mismatch stream={stream} want={} got={}", want.len(), got.len());
             let ax = nodes[0].sessions.get(&conn).and_then(|s| s.tx_streams.get(&stream)).map(|t| (t.next_off, t.pending())).unwrap_or((0,0));
             let br = nodes[1].sessions.get(&conn).and_then(|s| s.rx_streams.get(&stream)).map(|r| r.expected).unwrap_or(0);
-            println!("    alice next_off={} pending={} oldest_sent={} hub_tick={} bob expected={}", ax.0, ax.1, nodes[0].sessions.get(&conn).and_then(|s| s.tx_streams.get(&stream)).and_then(|t| t.oldest_sent()).unwrap_or(u64::MAX), hub.tick, br);
+            println!("    alice next_off={} pending={} in_flight={} hub_tick={} bob expected={}", ax.0, ax.1, nodes[0].sessions.get(&conn).map(|s| s.in_flight_total()).unwrap_or(0), hub.tick, br);
         }
     }
 

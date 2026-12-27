@@ -86,7 +86,7 @@ fn sessions_learn_and_follow_the_peer_address() {
     assert_eq!(b.addr_of(conn), 1);
 
     // The peer roams: an authenticated packet from a new address moves it.
-    let d = a.send_frame(conn, &Frame { ftype: newnet::streams::FRAME_DGRAM, id: 0, off: 0, cum: 0, sacks: vec![], data: vec![7] }).unwrap();
+    let d = a.send_frame(conn, &Frame { ftype: newnet::streams::FRAME_DGRAM, id: 0, off: 0, ack: None, data: vec![7] }).unwrap();
     b.on_datagram_from(9, &d, 2);
     assert_eq!(b.addr_of(conn), 9);
 

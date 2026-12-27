@@ -37,10 +37,13 @@ fn handshake_roundtrip_opens_both_sides() {
 
     // Data flows both directions.
     let dp = a.send_msg(conn, 0, &newnet::content::Msg::Text("hi".into()));
-    let back = b.on_datagram(&dp[0], 1);
-    println!("dp len {} back len {} bobstats {:?}", dp.len(), back.len(), b.stats);
-    assert!(!back.is_empty(), "ack back");
-    a.on_datagram(&back[0], 1);
+    b.on_datagram(&dp[0], 2);
+    // v2 sends no per-packet ACK: the ACK for the data goes out on its own
+    // deadline (spec 5.2 R4), and only a tick can pay it.
+    // The data arrived at tick 2, so the deadline sits at tick 4.
+    let back: Vec<Vec<u8>> = b.tick_sessions(4, 500).into_iter().map(|(_, p)| p).collect();
+    assert_eq!(back.len(), 1, "the deadline ACK comes back");
+    a.on_datagram(&back[0], 4);
     let got: Vec<_> = b.recv_msgs(conn, 0);
     assert_eq!(got.len(), 1);
 }
