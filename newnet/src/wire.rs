@@ -5,6 +5,7 @@ pub const MAGIC: [u8; 4] = *b"NEW1";
 pub const VERSION: u8 = 2;
 pub const HEADER_LEN: usize = 24;
 pub const MAX_DATAGRAM: usize = 1200;
+pub const MAX_DATAGRAM_A7: usize = 1453;
 
 pub const TYPE_HANDSHAKE1: u8 = 0;
 pub const TYPE_HANDSHAKE2: u8 = 1;

@@ -1,10 +1,12 @@
-// The in-flight cap: a large send releases only MAX_IN_FLIGHT chunks, ACKs
-// release the rest, and reordering inside the cap never trips the replay window.
+// Congestion window & flow-control gating (spec step 11): a large send
+// respects cwnd and connection flow credit, bytes_in_flight <= cwnd, packets
+// in flight <= 1024, and reordering never trips the replay window.
 
+use newnet::cc::{INITIAL_CWND, MAX_CWND};
 use newnet::crypto::PeerRecord;
 use newnet::link::{Hub, ADDR_ANY};
 use newnet::node::Node;
-use newnet::session::MAX_IN_FLIGHT;
+use newnet::session::CONN_WINDOW;
 
 mod common;
 use common::complete_cookie_round;
@@ -19,18 +21,15 @@ fn pair() -> (Node, Node) {
     (a, b)
 }
 
-// Full open through the nodes, cookie round included. Returns the conn id
-// and the handshake datagram as an eavesdropper would have recorded it:
-// the copy that carries the cookie.
 fn open(a: &mut Node, b: &mut Node, eph: u8) -> (u64, Vec<u8>) {
     let (conn, hs1) = a.connect("bob", Some([eph; 32])).unwrap();
     let hs1 = complete_cookie_round(a, b, hs1, ADDR_ANY);
     let hs2 = b.on_datagram(&hs1, 1);
-    assert_eq!(hs2.len(), 1, "responder answers: {:?}", b.stats);
+    assert_eq!(hs2.len(), 1);
     let confirm = a.on_datagram(&hs2[0], 1);
-    assert_eq!(confirm.len(), 1, "initiator proves its keys with one packet");
+    assert_eq!(confirm.len(), 1);
     let reply = b.on_datagram(&confirm[0], 1);
-    assert_eq!(reply.len(), 1, "responder answers the confirming PING");
+    assert_eq!(reply.len(), 1);
     assert!(a.on_datagram(&reply[0], 1).is_empty());
     assert!(a.is_open(conn) && b.is_open(conn));
     (conn, hs1)
@@ -44,43 +43,57 @@ fn chunk_pattern(n: usize) -> Vec<u8> {
 fn a_large_send_releases_only_the_cap() {
     let (mut a, mut b) = pair();
     let (conn, _) = open(&mut a, &mut b, 1);
-    let out = a.send_bytes(conn, 1, &chunk_pattern(3000), 0);
-    assert_eq!(out.len(), MAX_IN_FLIGHT);
-    assert_eq!(a.sessions[&conn].in_flight_total(), MAX_IN_FLIGHT);
-    assert_eq!(a.sessions[&conn].queued_chunks(), 3000 - MAX_IN_FLIGHT);
+    let data = chunk_pattern(3000);
+    let (accepted, out) = a.send_bytes(conn, 1, &data, 0);
+    assert_eq!(accepted, CONN_WINDOW as usize, "flow control caps accepted prefix to CONN_WINDOW");
+    assert_eq!(out.len(), 10, "INITIAL_CWND (12000) releases 10 chunks of 1153 wire bytes");
+    assert!(a.sessions[&conn].bytes_in_flight() <= INITIAL_CWND);
+    assert!(a.sessions[&conn].in_flight_total() <= 1024);
 }
 
 #[test]
 fn acks_release_the_rest_and_every_byte_arrives() {
     let (mut a, mut b) = pair();
     let (conn, _) = open(&mut a, &mut b, 2);
-    let want = chunk_pattern(3000);
-    let mut batch = a.send_bytes(conn, 1, &want, 0);
-    // Bob spent his one ACK of tick 1 on the handshake PING; the flood's
-    // first ACK can only come the next tick (spec 5.2 R5).
+    let want = chunk_pattern(2000);
+    let mut off = 0usize;
+    let mut got = Vec::new();
     let mut t = 2u64;
-    while !batch.is_empty() {
-        let mut from_b = Vec::new();
-        for p in &batch {
-            from_b.extend(b.on_datagram(p, t));
+    let mut to_b = Vec::new();
+    while got.len() < want.len() && t < 50_000 {
+        if off < want.len() {
+            let (acc, outs) = a.send_bytes(conn, 1, &want[off..], t);
+            off += acc;
+            to_b.extend(outs);
         }
-        let mut next = Vec::new();
-        for r in &from_b {
-            next.extend(a.on_datagram(r, t));
+        let mut to_a = Vec::new();
+        for p in to_b.drain(..) {
+            to_a.extend(b.on_datagram(&p, t));
         }
-        assert!(a.sessions[&conn].in_flight_total() <= MAX_IN_FLIGHT);
-        batch = next;
+        got.extend(b.take_stream_bytes(conn, 1));
+        for (_, p) in b.tick_sessions(t, 500) {
+            to_a.push(p);
+        }
+        for r in to_a {
+            to_b.extend(a.on_datagram(&r, t));
+        }
+        for (_, p) in a.tick_sessions(t, 500) {
+            to_b.push(p);
+        }
+        assert!(a.sessions[&conn].bytes_in_flight() <= a.sessions[&conn].cwnd());
+        assert!(a.sessions[&conn].cwnd() <= MAX_CWND);
+        assert!(a.sessions[&conn].in_flight_total() <= 1024);
         t += 1;
     }
-    assert_eq!(a.sessions[&conn].queued_chunks(), 0);
-    assert_eq!(b.take_stream_bytes(conn, 1), want);
+    assert_eq!(got, want);
 }
 
 #[test]
 fn a_small_send_is_unchanged() {
     let (mut a, mut b) = pair();
     let (conn, _) = open(&mut a, &mut b, 3);
-    let out = a.send_bytes(conn, 1, &chunk_pattern(5), 0);
+    let (accepted, out) = a.send_bytes(conn, 1, &chunk_pattern(5), 0);
+    assert_eq!(accepted, 5 * newnet::streams::CHUNK);
     assert_eq!(out.len(), 5);
 }
 
@@ -93,23 +106,24 @@ fn reordering_inside_the_cap_never_trips_the_replay_window() {
     for o in b.on_datagram(&hs1, 0) {
         for c in a.on_datagram(&o, 0) {
             for d in b.on_datagram(&c, 0) {
-                // Deliver Bob's ACK too: until it lands, Alice's confirming
-                // PING still occupies a slot in her in-flight budget.
                 a.on_datagram(&d, 0);
             }
         }
     }
     assert!(a.is_open(conn) && b.is_open(conn));
 
-    let want = chunk_pattern(3000);
-    let first = a.send_bytes(conn, 1, &want, 0);
-    assert_eq!(first.len(), MAX_IN_FLIGHT);
-    for p in &first {
-        hub.send(0, p);
-    }
-
+    let want = chunk_pattern(1500);
+    let mut off = 0usize;
+    let mut got = Vec::new();
     let mut rounds = 0usize;
-    loop {
+    while got.len() < want.len() {
+        if off < want.len() {
+            let (acc, outs) = a.send_bytes(conn, 1, &want[off..], hub.tick);
+            off += acc;
+            for p in outs {
+                hub.send(0, &p);
+            }
+        }
         hub.step();
         for i in 0..2 {
             let pkts = hub.drain(i);
@@ -120,24 +134,19 @@ fn reordering_inside_the_cap_never_trips_the_replay_window() {
                 }
             }
         }
-        for (_, o) in a.tick_sessions(hub.tick, 3) {
+        got.extend(b.take_stream_bytes(conn, 1));
+        for (_, o) in a.tick_sessions(hub.tick, 500) {
             hub.send(0, &o);
         }
-        // Bob must tick too: the tail ACK that frees Alice's last chunks is
-        // owed by the deadline rule, and only a tick can pay it.
-        for (_, o) in b.tick_sessions(hub.tick, 3) {
+        for (_, o) in b.tick_sessions(hub.tick, 500) {
             hub.send(1, &o);
         }
+        assert!(a.sessions[&conn].cwnd() <= MAX_CWND);
+        assert!(a.sessions[&conn].in_flight_total() <= 1024);
         rounds += 1;
-        if b.sessions[&conn].delivered.get(&1).map(|v| v.len()).unwrap_or(0) >= want.len() {
-            break;
-        }
-        assert!(rounds < 5_000, "5,000 rounds reached: delivered={} alice in_flight={} queued={}",
-            b.sessions[&conn].delivered.get(&1).map(|v| v.len()).unwrap_or(0),
-            a.sessions[&conn].in_flight_total(),
-            a.sessions[&conn].queued_chunks());
+        assert!(rounds < 50_000, "stuck: got={} want={}", got.len(), want.len());
     }
-    assert_eq!(b.take_stream_bytes(conn, 1), want);
+    assert_eq!(got, want);
     assert_eq!(a.stats.data_replay, 0);
     assert_eq!(b.stats.data_replay, 0);
 }

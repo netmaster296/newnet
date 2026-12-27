@@ -309,7 +309,8 @@ fn a_forged_far_future_sequence_number_derives_no_keys() {
     b.on_datagram(&newnet::attacks::spoof_data(conn, u64::MAX, &[1u8; 32], b"x"), 2);
     assert_eq!(b.sessions[&conn].rx_generations(), before);
     // The session is unharmed.
-    for p in a.send_bytes(conn, 1, b"still here", 2) {
+    let (_, pkts) = a.send_bytes(conn, 1, b"still here", 2);
+    for p in pkts {
         b.on_datagram(&p, 2);
     }
     assert_eq!(b.take_stream_bytes(conn, 1), b"still here".to_vec());

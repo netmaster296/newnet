@@ -87,11 +87,12 @@ impl KeyChain {
         Some(self.gens[(gen - self.base) as usize])
     }
     // Erase every generation below `gen`, zeroing each key before dropping
-    // it. The newest key is never removed.
+    // it via the non-elidable `secure_zero` barrier. The newest key is never
+    // removed.
     pub fn forget_before(&mut self, gen: u64) {
         while self.base < gen && self.gens.len() > 1 {
             if let Some(front) = self.gens.front_mut() {
-                front.fill(0);
+                crate::asm_accel::secure_zero(front);
             }
             self.gens.pop_front();
             self.base += 1;

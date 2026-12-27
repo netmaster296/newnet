@@ -1,6 +1,6 @@
 # newnet wire version 2: specification
 
-Status, 2026-11-16. This is the working specification for version 2. It is "design B" (smallest correct change) from a design round that was stopped early to save cost, so it was not compared against alternatives. Sections 1 to 4 and steps 1 to 7 (phase 1, ending at a file sent between two real machines) have been read and accepted. Sections 5 to 7 and steps 8 to 14 (phase 2, performance) have NOT been reviewed yet and must be before step 8 starts.
+Status, 2026-11-16. This is the working specification for version 2. It is "design B" (smallest correct change) from a design round that was stopped early to save cost, so it was not compared against alternatives. Sections 1 to 4 and steps 1 to 7 (phase 1, ending at a file sent between two real machines) have been read and accepted. Sections 5 to 7 and steps 8 to 14 (phase 2, performance) have NOT been reviewed yet and must be before step 8 starts. Amendment A7 and section 13 (phase 3, gateway mode, speed floor) were drafted 2026-11-17 and are PROPOSED: they answer the owner's stated objective (every LAN device through newnet, and speed at least equal to the ordinary internet) and need the owner's review before any phase 3 step starts.
 
 The open questions in section 12 are answered with their recommended answers until the owner says otherwise. The ones that matter for phase 1: a cookie on every handshake; a stamp floor five minutes before process start; one tick equals 1 ms; private keys protected by file permissions (mode 600 on Linux, an ACL set with icacls on Windows), with no passphrase.
 
@@ -29,6 +29,28 @@ A6. Fixes found when the phase 1 chain was checked. Do both as one step, after s
       - Mutations: do not call `set_gap_interval` in `bind_with_capacity` (the endpoint test fails); compare with `now > sent` in `gap_retransmit_spaced` (the streams test fails).
       - Acceptance: `cargo test --test keys_cli` passes FIVE times in a row and each run takes under 90 seconds. Record the five times.
   (b) In `Node::on_hs2` the pending attempt is removed before the session-room check, so when the node already holds `MAX_SESSIONS` sessions the attempt is consumed instead of the packet being dropped. Check for room first. When there is none: count `sessions_refused_full`, leave the pending attempt in place, return nothing. Test in `tests/responder_limits.rs`, `a_full_initiator_keeps_its_pending_attempt`: a node holding `MAX_SESSIONS` sessions that receives a valid HANDSHAKE2 for a pending attempt still has `pending_count()` unchanged and `sessions_refused_full` one higher. Mutation: restore the old order; the test fails.
+
+A7. (PROPOSED 2026-11-17, owner requirement; the constants await the owner's yes). Speed floor. Owner requirement, 2026-11-17: a newnet path must be at least as fast as the ordinary internet on the same path. Acceptance: on the two-machine run (11.2) and every gate run (13.7), newnet goodput is at least 90 percent of a baseline measured on the same path without newnet (iperf3 TCP, plus a file copy). Record baseline and newnet numbers side by side in the maintainer notes.
+
+  Phase 2 (steps 8 to 14) stays as written. When step p20 (13.9) runs, these constants change together; changing one alone breaks a memory or ACK bound:
+
+  | Constant | Phase 2 | A7 | Why |
+  |---|---|---|---|
+  | datagram max | 1200 | configurable 1200 to 1452, default 1200 | no PMTUD, so a 1453-byte datagram risks fragmentation on unknown paths; LAN runs opt in with `--mtu 1453` at both ends |
+  | CHUNK | 1100 | 1400 when `--mtu 1453` | fewer packets per byte |
+  | CONN_WINDOW | 1 MiB | 4 MiB | BDP of 1 Gbit/s at 33 ms is about 3.75 MiB; 100 Mbit/s at 300 ms also fits; above that the window binds and the run records it |
+  | SEND_BUF_MAX | 4 MiB | 16 MiB | keep the sender ahead of a 4 MiB window |
+  | replay window | 2048 | 8192 | a full window of 1400-byte packets is 2925 packets in flight; it must fit the bitmap |
+  | ACK scan | 256 | 1024 | report ranges across the deeper window |
+  | MAX_CWND | 1 228 800 | 4 194 304 | still at most half the replay window (4096 packets) |
+  | MAX_DGRAMS_PER_TICK | 64 | 256 | 1453 B times 256 per ms is about 2.98 Gbit/s: headroom, not a target |
+
+  Memory per session worst case: 4 MiB window plus about 0.5 MiB bookkeeping = 4.5 MiB; times 64 sessions = about 290 MiB per node. Accepted.
+
+A8. ACK scan and ACK timing, decided by the owner 2026-11-18 after the p8 resume run. Three changes, found by measurement (synth_40flows: 644 rounds at ratio 3.18 with these as previously specified, against 33 at 1.0 in phase 1):
+  (a) The ACK scan is the whole replay window, not 256. A scan of 256 counts down from the largest received number, so one early packet pushes earlier numbers out of every later ACK, and the sender retransmits packets the receiver already holds. Section 5.2: `ReplayWindow::ranges(16, REPLAY_WINDOW)`; the sentence about numbers more than 256 behind is replaced: every number still in the window is reportable; cost is at most the window's bit tests per ACK, bounded and bounded below by the one-ACK-per-tick rule (R5). Section 8: `ACK_SCAN = 2048`, equal to REPLAY_WINDOW. (A7 does not change this row beyond what its window row implies: the scan equals the window.)
+  (b) The owed ACK is sealed at the end of the receiver's tick, not in the answer to the packet that triggered it. A node processes every datagram of a tick, then seals at most one ACK covering the whole tick (R5 unchanged). A node that answers a packet with an ACK before processing the rest of the tick's packets reports a stale window. `Node` does not call `take_ack` inside `on_datagram_src` processing; it calls it in `tick_sessions` (and the UDP endpoint ticks after each socket batch, so the real path is covered). Tests that expect the ACK back from the same `on_datagram` call change to tick first.
+  (c) The replay harness ticks both endpoints, not only the sender. A receiver that is never ticked never pays its deadline ACKs; the measured storm is partly that. Any harness or pump that drives a v2 transfer must tick both sides every round and must not stop while a session still tracks or queues packets (an unacknowledged packet promises timer output up to `timeout` ticks ahead).
 
 ---
 
@@ -812,3 +834,82 @@ Every key test names the mutation it catches (section 10); the implementer appli
 9. Window 1 MiB and egress ceiling 64 datagrams per ms (about 77 MB/s)? Recommend **keep** for the first two-machine runs; raise the ceiling only after step 14 shows the cap is what limits throughput.
 10. Optimistic-ACK defence (skip packet numbers on purpose and reject ACKs for the skipped ones)? Recommend **not now**; the exposure is limited to the sender's own path at 1.2 MB in flight, and each added mechanism is one more place for a weak implementer to err.
 11. Should the first transfer use `udpfile`'s existing 1 GiB cap and `.part`/rename behaviour unchanged? Recommend **yes**. Separately, the `<out>.part` symlink overwrite noted in the maintainer's notes is still open and unrelated to this design; fix it before using the tool on a shared machine.
+
+---
+
+
+## 13. Phase 3 (proposed, not reviewed): gateway mode
+
+Drafted 2026-11-17 against the owner objective: every device on the LAN (TV, iRobot, phones) carried through newnet sessions without touching the devices. Nothing here is built. The gate questions in 13.8 need owner answers before p15 starts.
+
+### 13.1 What gateway mode is
+
+Two roles, one binary, `newnet-gate`:
+
+- **gate**: the LAN route. It accepts ordinary TCP and UDP from unmodified devices and carries every flow inside one newnet session to an **exit**.
+- **exit**: terminates those flows and re-originates them on the ordinary internet, NAT at the exit host.
+
+One session, gate to exit. The section 7 adapter rules hold: payload bytes carried unmodified, fail closed, no cleartext fallback. The session's security properties protect the home-to-exit hop, which is the hop the threat model cares about. What it does not do: it cannot hide from a destination server that some machine at the exit connected to it. It hides the content and the home address. Stated plainly because these devices phone home.
+
+Lab runs: gate = the Kali VM (bridged), exit = the Windows host, then swap. Home run: gate = the VM or a small Linux box as the LAN route; exit = a rented VPS (owner's choice; off the owner LAN the host's ProtonVPN route problem stops mattering, and that must be settled before the home run). The Netgear stock firmware cannot run newnet; the router stays a modem and access point, and the gate becomes the only route.
+
+### 13.2 Flow model
+
+- A device TCP connection is terminated by the gate (a local proxy socket, not an IP tunnel), piped through one reliable stream, stream id = flow id; the exit re-originates the TCP to the destination. This keeps the section 7 rule (carry the bytes, rewrite nothing) and avoids inner-MSS rewriting: each TCP's MSS is negotiated on its own hop.
+- A device UDP flow (one 4-tuple) rides DGRAM frames whose `id` field carries the flow id.
+- Flow setup uses two new session frames, FLOW_OPEN (flow id, proto, destination address and port; v4 only in phase 3) and FLOW_CLOSE (flow id). Frame type values are fixed in p15 with byte-exact layout tests.
+- Both sides keep a flow table: flow id to {proto, destination, local socket, last-seen}. MAX_FLOWS = 4096 per side. UDP flows expire after 60 s idle. A TCP close propagates a FLOW_CLOSE. Over the cap: refuse the new flow and log. No local socket exists for a flow the peer has not opened with it.
+- Split horizon: the exit refuses FLOW_OPEN to RFC1918, link-local and multicast destinations unless `--allow-dest` names it. The gate never tunnels a destination inside the LAN prefix: device-to-device traffic stays on the LAN, casting and discovery keep working, and only the WAN-bound traffic enters the session.
+
+### 13.3 Local redirect (Linux gate)
+
+The gate redirects forwarded LAN traffic (LAN to non-LAN) to local listeners: TCP to a listen socket, UDP through per-flow nftables redirect. `ip_forward` on, masquerade only at the exit. The same hook does not exist on Windows in this crate: gate mode on Windows is out of scope for phase 3 and documented as such. The VM (or a small Linux box) is the supported gate.
+
+### 13.4 DNS and policy
+
+- Device DNS (:53) rides as a UDP flow; the exit forwards it to its configured resolver.
+- `gate.policy`, a text file in the peer-file spirit: allow or deny by exact name, name suffix, address or CIDR. Denied name: the gate answers NXDOMAIN. Denied address: no FLOW_OPEN. Default allow.
+- One log file, local, size-rotated. No remote telemetry, ever. The log says: time, device address, destination, decision, bytes. It is for the owner, and it is the owner's responsibility to keep it.
+
+### 13.5 Failure and fallback
+
+- Session not Open: the gate drops forwarded traffic, counts, logs, sends RST for TCP. Devices time out. There is no silent cleartext path.
+- `--bypass` is a restart-time flag, not a switch: the operator chooses cleartext while the session is down; the gate prints a loud warning at every start with it set.
+- A flow that errors at the exit gets FLOW_CLOSE and a local refusal.
+
+### 13.6 What this weakens (stated, not hidden)
+
+- The gate holds the only identity. Every device's traffic shares it. Per-device identity, pairing and per-device policy binding (device to identity) are not in this phase; they need a pairing story that does not exist yet.
+- The session is a single point: gate restart or exit restart drops every device flow at once.
+- The exit sees every flow's destination and content. Pick an exit you trust like your own machine; until then, self-host the exit (the VM, or a second box you own) and do not ship the LAN through a stranger's VPS.
+- Traffic analysis on the home-to-exit hop: packet numbers, sizes and timing stay cleartext (section 1 non-goals unchanged).
+- The policy denies and answers, but cannot make a device stop retrying; a doomed device will retry against the gate's refusals.
+
+### 13.7 Acceptance (phase 3)
+
+1. Lab, gate = VM, exit = host, `--mtu 1453` both ends: iperf3 TCP from a LAN client through the gate: newnet goodput >= 90 percent of the same iperf3 run direct (baseline recorded the same hour).
+2. UDP game-like probe: 100k datagrams one way, >= 98 percent delivered, latency p99 recorded against baseline.
+3. Fail closed: kill the exit mid-transfer: the client gets refusals within 2 s; no cleartext egress appears in a capture on either machine (`tcpdump`, zero plaintext bytes of the test marker on the home-to-exit path at any time).
+4. A full HTTP browsing session from a laptop through the gate, from a capture: DNS inside the session, no plaintext DNS on the LAN uplink.
+5. Device run (manual, staged, owner present): iRobot on a guest SSID or VLAN whose only route is the gate: the robot completes a normal run and map sync; the log and a capture show its flows inside the session; any broken function recorded honestly in the maintainer notes (camera features and vendor push may still fail for reasons newnet cannot fix).
+6. The A7 numbers from 11.2 re-measured with the phase 3 constants.
+
+### 13.8 Gate questions (owner, before p15)
+
+1. Proxy termination (13.2) or IP tunnel? Recommend **proxy**: simpler, MSS clean, matches the adapter table. IP tunnel later if end-to-end TCP across the session is ever needed.
+2. Exit trust: lab exits only (own machines), until a self-owned remote box exists? Recommend **yes**; VPS exit only when a paid box you control exists.
+3. `--bypass` flag exists at all? Recommend **yes** (an operator escape hatch, never automatic).
+4. Guest VLAN or guest SSID for the first device run? Recommend whichever the RAX36S actually supports with a static route to the gate; owner checks the firmware.
+5. iRobot first device? Recommend **yes** (single-purpose, easy to re-route), TV second.
+6. DNS: relay through the exit, or gate-local resolver with policy? Recommend **relay** first; local resolution is a p19 decision at the run.
+
+### 13.9 Steps (driver ids p15 to p21; every step ends with tests, the named mutations in `qwen-run/v2/<step>.mutations.md`, and the normal gates)
+
+- **p15. Flow ids.** DGRAM `id` becomes the flow id. New frames FLOW_OPEN and FLOW_CLOSE with byte-exact tests (malformed cases: bad proto, zero id, duplicate open, close of unknown id: each refused, logged, no state). `Session` gains flow-open/close plumbing; the node enforces MAX_FLOWS. Mutations: accept a duplicate FLOW_OPEN (duplicate test fails); forget the cap (cap test fails).
+- **p16. `newnet-gate` skeleton.** `newnet-gate gate` and `newnet-gate exit`: session up with the existing key files and peers file; TCP listen; one hard-configured flow; bytes byte-exact; clean FLOW_CLOSE. Loopback and two-machine runs.
+- **p17. UDP relay.** Per-flow DGRAM path with `id`; 60 s expiry; MAX_FLOWS; split horizon at both ends; tests with hand-built opens.
+- **p18. DNS and policy.** :53 interception, `gate.policy` parse (same table of malformed lines as `peerbook`), NXDOMAIN answers, deny paths, log format fixed by test.
+- **p19. LAN passthrough and split horizon audit.** LAN-prefix never-tunnel rule proven in a lab test; mDNS/SSDP never enter the session; exit-side RFC1918 refusal re-tested from the gate side.
+- **p20. Speed.** The A7 constants (all together), `--mtu 1453` negotiation at both ends (refuse mismatch), replay window 8192 with the ACK scan 1024, benchmark runs recorded. Tests: oversized datagram refused on a default endpoint; mismatched `--mtu` refuses to connect; window math tests updated from the phase 2 numbers.
+- **p21. Device run.** The 13.7 list, by hand, results recorded. No gate mutation applies; the record is the artifact.
+

@@ -52,11 +52,14 @@ fn two_megabytes_cross_the_loopback_byte_exact() {
     pump(&mut a, &mut b, |a, b| a.node.is_open(conn) && b.node.is_open(conn), 10);
 
     let data: Vec<u8> = (0..2_000_000u64).map(|i| (i.wrapping_mul(31).wrapping_add(i / 1000)) as u8).collect();
-    a.send_bytes(conn, 1, &data);
+    let mut sent = 0usize;
 
     let start = Instant::now();
     let mut got: Vec<u8> = Vec::new();
     while got.len() < data.len() {
+        if sent < data.len() {
+            sent += a.send_bytes(conn, 1, &data[sent..]);
+        }
         let ra = a.poll().unwrap();
         let rb = b.poll().unwrap();
         got.extend(b.node.take_stream_bytes(conn, 1));
@@ -93,7 +96,7 @@ fn garbage_from_the_network_is_ignored() {
     let raw = UdpSocket::bind("127.0.0.1:0").unwrap();
     raw.send_to(b"hello", b.local_addr()).unwrap();
     raw.send_to(&[0xFFu8; 40], b.local_addr()).unwrap();
-    let mut look = newnet::wire::encode(
+    let look = newnet::wire::encode(
         &newnet::wire::Header { version: newnet::wire::VERSION, ptype: newnet::wire::TYPE_HANDSHAKE1, conn_id: 0xDEAD_BEEF, seq: 0, len: 76 },
         &(0..76u8).map(|i| i.wrapping_mul(7).wrapping_add(3)).collect::<Vec<u8>>(),
     );

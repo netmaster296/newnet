@@ -270,12 +270,12 @@ fn main() {
     }
     assert!(nodes[0].is_open(conn) && nodes[1].is_open(conn));
 
-    // ---- replay: each flow direction is its own stream, chunked per trace packet ----
+    // ---- replay: each flow direction is its own stream, respecting flow-control backpressure ----
     let payloads = if o.compat { flow_payloads(&pkts, &sel, linktype) } else { Vec::new() };
     let t_rep = Instant::now();
     let mut sent_pkts = 0usize;
     let mut sent_bytes = 0u64;
-    let mut expected: Vec<(u32, Vec<u8>)> = Vec::new(); // stream id, expected bytes
+    let mut expected: Vec<(u32, Vec<u8>)> = Vec::new();
     for (k, f) in sel.iter().enumerate() {
         for (dir, sizes) in [(0usize, &f.sizes_ab), (1, &f.sizes_ba)] {
             if sizes.is_empty() {
@@ -307,24 +307,43 @@ fn main() {
                     continue;
                 }
                 buf.extend_from_slice(chunk);
-                let out = nodes[0].send_bytes(conn, stream, chunk, 0);
-                // Count chunks submitted, not datagrams released: with the
-                // in-flight cap most of them leave later, as ACKs arrive.
                 sent_pkts += chunk.len().div_ceil(newnet::streams::CHUNK);
                 sent_bytes += chunk.len() as u64;
-                for p in out {
-                    hub.send(0, &p);
-                }
             }
             expected.push((stream, buf));
         }
     }
+    let mut stream_cursor: Vec<usize> = vec![0; expected.len()];
+    let mut received_map: std::collections::HashMap<u32, Vec<u8>> = std::collections::HashMap::new();
     let rep_send = t_rep.elapsed().as_secs_f64();
 
-    // drain with retransmit timers running
+    // Drive both endpoints with flow-control reads and ticks on BOTH sides (A8c).
     let total_expected: u64 = expected.iter().map(|(_, b)| b.len() as u64).sum();
+    let mut delivered_total = 0u64;
     let mut rounds = 0usize;
-    for _ in 0..200_000 {
+    let mut next_stream_idx = 0usize;
+    for _ in 0..400_000 {
+        // Feed available credit round-robin across streams.
+        let nstreams = expected.len();
+        if nstreams > 0 {
+            for _ in 0..nstreams {
+                let idx = next_stream_idx % nstreams;
+                next_stream_idx += 1;
+                let (stream, ref want) = expected[idx];
+                let off = stream_cursor[idx];
+                if off < want.len() {
+                    let end = (off + 8 * newnet::streams::CHUNK).min(want.len());
+                    let (acc, outs) = nodes[0].send_bytes(conn, stream, &want[off..end], hub.tick);
+                    stream_cursor[idx] += acc;
+                    for p in outs {
+                        hub.send(0, &p);
+                    }
+                    if acc == 0 {
+                        break;
+                    }
+                }
+            }
+        }
         hub.step();
         let mut any = false;
         for n in 0..2 {
@@ -340,22 +359,25 @@ fn main() {
                 }
             }
         }
-        let outs = nodes[0].tick_sessions(hub.tick, 3);
-        for (_, o2) in outs {
-            hub.send(0, &o2);
-            any = true;
+        // Drain delivered bytes on receiver so connection credit advances.
+        for &(stream, _) in &expected {
+            let got = nodes[1].take_stream_bytes(conn, stream);
+            if !got.is_empty() {
+                delivered_total += got.len() as u64;
+                received_map.entry(stream).or_default().extend_from_slice(&got);
+            }
+        }
+        // Tick BOTH endpoints (Amendment A8c).
+        for n in 0..2 {
+            let outs = nodes[n].tick_sessions(hub.tick, 500);
+            for (_, o2) in outs {
+                hub.send(n, &o2);
+                any = true;
+            }
         }
         rounds += 1;
-        if rounds % 2000 == 0 { eprintln!("round={} any={} ok={} fwd={} pend={}", rounds, any, nodes[1].stats.data_ok, hub.forwarded, nodes[0].sessions.get(&conn).map(|s| s.tx_streams.values().map(|t| t.pending()).sum::<usize>()).unwrap_or(0)); }
-        if !any {
-            let deliv = nodes[1]
-                .sessions
-                .get(&conn)
-                .map(|s| s.delivered.values().map(|v| v.len() as u64).sum())
-                .unwrap_or(0);
-            if deliv >= total_expected {
-                break;
-            }
+        if delivered_total >= total_expected && !any {
+            break;
         }
     }
     let rep_total = t_rep.elapsed().as_secs_f64();
@@ -365,7 +387,7 @@ fn main() {
     let mut mismatches = 0usize;
     let mut delivered_bytes = 0u64;
     for (stream, want) in &expected {
-        let got = nodes[1].take_stream_bytes(conn, *stream);
+        let got = received_map.remove(stream).unwrap_or_default();
         delivered_bytes += got.len() as u64;
         let ok = got.len() == want.len()
             && got.iter().enumerate().all(|(i, b)| *b == want[i]);

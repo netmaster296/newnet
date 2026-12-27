@@ -27,6 +27,16 @@ jobs:
         with:
           workspaces: newnet -> target
 
-      - name: Run test suite
+      - name: Run full test suite (default asm-accel)
         working-directory: newnet
         run: cargo test --all-targets
+
+      - name: Run pure-safe Rust tests (no-default-features)
+        working-directory: newnet
+        run: cargo test --no-default-features --lib
+
+      - name: Smoke test demo and wire inspector (release)
+        working-directory: newnet
+        run: |
+          cargo run --release --bin demo
+          cargo run --release --bin newnet-inspect -- hex 4e45573102030807060504030201000000000000000010004066a83b52d0598b20ebf777341ab3e7

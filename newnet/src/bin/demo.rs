@@ -194,17 +194,19 @@ fn main() {
     let pipe: Vec<u8> = rng.bytes(100 * 1024);
     let mut a_pipe = ByteAdapter::new(ab_conn, 2);
     let mut b_pipe = ByteAdapter::new(bob_conn, 2);
-    let out = a_pipe.write(&mut nodes[ALICE], &pipe, hub.tick);
-    for o in out {
-        hub.send(ALICE, &o);
-    }
-    pump(&mut hub, &mut nodes, 300);
+    let mut pipe_off = 0usize;
     let mut rx_pipe = Vec::new();
-    rx_pipe.extend(b_pipe.read(&mut nodes[BOB]));
     while rx_pipe.len() < pipe.len() {
-        let r = pump(&mut hub, &mut nodes, 100);
+        if pipe_off < pipe.len() {
+            let (acc, out) = a_pipe.write(&mut nodes[ALICE], &pipe[pipe_off..], hub.tick);
+            pipe_off += acc;
+            for o in out {
+                hub.send(ALICE, &o);
+            }
+        }
+        let r = pump(&mut hub, &mut nodes, 200);
         rx_pipe.extend(b_pipe.read(&mut nodes[BOB]));
-        if r == 0 {
+        if r == 0 && pipe_off == pipe.len() {
             break;
         }
     }
@@ -261,24 +263,24 @@ fn main() {
         frames.push(Msg::Video { keyframe: key, pts: i * 3003, sha256: h, bytes: data });
     }
     let sent_frames = frames.len();
+    let mut video_wire = Vec::new();
     for f in &frames {
-        let out = nodes[ALICE].send_msg(ab_conn, 4, f);
-        for o in out {
-            hub.send(ALICE, &o);
-        }
+        video_wire.extend_from_slice(&content::put(f));
     }
-    let rounds = pump_timeout(&mut hub, &mut nodes, 2000, 20);
-    let alice_next = nodes[ALICE].sessions[&ab_conn].tx_streams.get(&4).map(|t| t.next_off).unwrap_or(0);
-    let bob_exp = nodes[BOB].sessions[&bob_conn].rx_streams.get(&4).map(|r| r.expected).unwrap_or(0);
-    println!("  video offsets: alice sent {alice_next}, bob delivered {bob_exp}");
+    let mut v_off = 0usize;
     let mut ok_frames = 0usize;
     let mut bad_frames = 0usize;
-    loop {
-        let ms = nodes[BOB].recv_msgs(bob_conn, 4);
-        if ms.is_empty() {
-            break;
+    let mut rounds = 0usize;
+    while ok_frames + bad_frames < sent_frames && rounds < 20_000 {
+        if v_off < video_wire.len() {
+            let (acc, out) = nodes[ALICE].send_bytes(ab_conn, 4, &video_wire[v_off..], hub.tick);
+            v_off += acc;
+            for o in out {
+                hub.send(ALICE, &o);
+            }
         }
-        for m in ms {
+        rounds += pump_timeout(&mut hub, &mut nodes, 50, 20);
+        for m in nodes[BOB].recv_msgs(bob_conn, 4) {
             if let Msg::Video { sha256, bytes, .. } = m {
                 if content::sha256(&bytes) == sha256 {
                     ok_frames += 1;
@@ -288,6 +290,9 @@ fn main() {
             }
         }
     }
+    let alice_next = nodes[ALICE].sessions[&ab_conn].tx_streams.get(&4).map(|t| t.next_off).unwrap_or(0);
+    let bob_exp = nodes[BOB].sessions[&bob_conn].rx_streams.get(&4).map(|r| r.expected).unwrap_or(0);
+    println!("  video offsets: alice sent {alice_next}, bob delivered {bob_exp}");
     assert_eq!(bad_frames, 0);
     assert_eq!(ok_frames, sent_frames);
     println!("[8] video {sent_frames}/{sent_frames} frames delivered+hash-verified through 2% loss and reorder, {rounds} rounds drained (retransmits deduped by offsets; replays counted: {})", nodes[BOB].stats.data_replay);

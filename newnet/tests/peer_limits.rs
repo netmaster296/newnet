@@ -1,7 +1,6 @@
-// Peer limits: a peer that completed the handshake is trusted to be who it
-// says, not to be well behaved. It may not make the node buffer unbounded
-// out-of-order chunks, open unbounded streams, or create sender state for
-// streams the node never sent on.
+// Peer limits (spec section 6.3): a peer that violates out-of-order buffer,
+// stream count, or flow-control limits closes the session immediately so no
+// refused data is ever acknowledged by packet-number ACKs.
 
 use newnet::crypto::PeerRecord;
 use newnet::link::ADDR_ANY;
@@ -22,16 +21,15 @@ fn pair() -> (Node, Node) {
     (a, b)
 }
 
-// Full open through the nodes, cookie round included: HS1, COOKIE, HS1, HS2, PING, reply.
 fn open(a: &mut Node, b: &mut Node, eph: u8) -> u64 {
     let (conn, hs1) = a.connect("bob", Some([eph; 32])).unwrap();
     let hs1 = complete_cookie_round(a, b, hs1, ADDR_ANY);
     let hs2 = b.on_datagram(&hs1, 1);
-    assert_eq!(hs2.len(), 1, "responder answers: {:?}", b.stats);
+    assert_eq!(hs2.len(), 1);
     let confirm = a.on_datagram(&hs2[0], 1);
-    assert_eq!(confirm.len(), 1, "initiator proves its keys with one packet");
+    assert_eq!(confirm.len(), 1);
     let reply = b.on_datagram(&confirm[0], 1);
-    assert_eq!(reply.len(), 1, "responder answers the confirming PING");
+    assert_eq!(reply.len(), 1);
     assert!(a.on_datagram(&reply[0], 1).is_empty());
     assert!(a.is_open(conn) && b.is_open(conn));
     conn
@@ -56,61 +54,74 @@ fn an_ack_for_a_packet_never_sent_creates_no_state() {
             .unwrap();
         b.on_datagram(&dgram, 2);
     }
-    assert_eq!(b.sessions[&conn].tx_streams.len(), 0, "a lying ACK creates no sender state");
-    assert_eq!(b.sessions[&conn].stat_badack, 200, "and is counted as a bad ACK each time");
+    assert_eq!(b.sessions[&conn].tx_streams.len(), 0);
+    assert_eq!(b.sessions[&conn].stat_badack, 200);
+    assert_eq!(b.stats.bad_ack, 200);
 }
 
 #[test]
-fn out_of_order_buffering_is_capped() {
+fn out_of_order_buffering_overflow_closes_session() {
     let (mut a, mut b) = pair();
     let conn = open(&mut a, &mut b, 2);
-    let mut acks = 0usize;
-    for i in 0..3000u64 {
-        let dgram = a.send_frame(conn, &Frame { ftype: FRAME_STREAM, id: 1, off: 2 * (i + 1), data: vec![i as u8], ack: None }).unwrap();
-        acks += b.on_datagram(&dgram, 2).len();
+    for i in 0..MAX_RX_BUFFERED as u64 {
+        let dgram = a
+            .send_frame(conn, &Frame { ftype: FRAME_STREAM, id: 1, off: 2 * (i + 1), data: vec![i as u8], ack: None })
+            .unwrap();
+        b.on_datagram(&dgram, 2);
     }
+    assert!(b.is_open(conn));
     assert_eq!(b.sessions[&conn].rx_buffered(), MAX_RX_BUFFERED);
-    assert_eq!(b.sessions[&conn].stat_overlimit, 3000 - MAX_RX_BUFFERED as u64);
-    assert_eq!(acks, 1, "a flood in one tick draws one ACK, at the fourth packet");
+    // One more out-of-order chunk exceeds MAX_RX_BUFFERED and closes the session.
+    let overflow = a
+        .send_frame(conn, &Frame { ftype: FRAME_STREAM, id: 1, off: 2 * (MAX_RX_BUFFERED as u64 + 1), data: vec![9], ack: None })
+        .unwrap();
+    assert!(b.on_datagram(&overflow, 2).is_empty());
+    assert!(!b.is_open(conn));
+    assert_eq!(b.stats.flow_violations, 1);
 }
 
 #[test]
 fn filling_a_hole_frees_room() {
     let (mut a, mut b) = pair();
     let conn = open(&mut a, &mut b, 3);
-    for i in 0..3000u64 {
-        let dgram = a.send_frame(conn, &Frame { ftype: FRAME_STREAM, id: 1, off: 2 * (i + 1), data: vec![i as u8], ack: None }).unwrap();
+    for i in 0..100u64 {
+        let dgram = a
+            .send_frame(conn, &Frame { ftype: FRAME_STREAM, id: 1, off: 2 * (i + 1), data: vec![i as u8], ack: None })
+            .unwrap();
         b.on_datagram(&dgram, 2);
     }
-    assert_eq!(b.sessions[&conn].rx_buffered(), MAX_RX_BUFFERED);
-    // The hole at 0..2 joins up with the chunk at offset 2 and drains.
-    let dgram = a.send_frame(conn, &Frame { ftype: FRAME_STREAM, id: 1, off: 0, data: vec![200, 201], ack: None }).unwrap();
+    assert_eq!(b.sessions[&conn].rx_buffered(), 100);
+    let dgram = a
+        .send_frame(conn, &Frame { ftype: FRAME_STREAM, id: 1, off: 0, data: vec![200, 201], ack: None })
+        .unwrap();
     b.on_datagram(&dgram, 3);
-    assert!(b.sessions[&conn].rx_buffered() < MAX_RX_BUFFERED);
+    assert_eq!(b.sessions[&conn].rx_buffered(), 99);
     assert_eq!(b.sessions[&conn].delivered[&1], vec![200, 201, 0]);
-    // Room freed: a fresh high offset is accepted, no new refusal.
-    let over_before = b.sessions[&conn].stat_overlimit;
-    let dgram = a.send_frame(conn, &Frame { ftype: FRAME_STREAM, id: 1, off: 100_000, data: vec![7], ack: None }).unwrap();
-    // The tick already spent its one ACK on the first packet of tick 3: the
-    // new packet's number rides the next ACK, but it was not refused.
-    assert_eq!(b.on_datagram(&dgram, 3).len(), 0, "one ACK per tick");
-    assert!(b.sessions[&conn].rx_buffered() > 0, "the freed slot accepted the chunk");
-    assert_eq!(b.sessions[&conn].stat_overlimit, over_before);
 }
 
 #[test]
-fn stream_count_is_capped() {
+fn stream_count_overflow_closes_session() {
     let (mut a, mut b) = pair();
     let conn = open(&mut a, &mut b, 4);
-    for id in 0..(MAX_STREAMS as u32 + 10) {
-        let dgram = a.send_frame(conn, &Frame { ftype: FRAME_STREAM, id, off: 0, data: vec![1], ack: None }).unwrap();
+    for id in 0..MAX_STREAMS as u32 {
+        let dgram = a
+            .send_frame(conn, &Frame { ftype: FRAME_STREAM, id, off: 0, data: vec![1], ack: None })
+            .unwrap();
         b.on_datagram(&dgram, 2);
     }
+    assert!(b.is_open(conn));
     assert_eq!(b.sessions[&conn].rx_streams.len(), MAX_STREAMS);
-    assert_eq!(b.sessions[&conn].stat_overlimit, 10);
-    // An existing stream id keeps working.
-    let dgram = a.send_frame(conn, &Frame { ftype: FRAME_STREAM, id: 0, off: 1, data: vec![2], ack: None }).unwrap();
-    assert_eq!(b.on_datagram(&dgram, 3).len(), 1);
+    // An existing stream keeps working.
+    let dgram = a
+        .send_frame(conn, &Frame { ftype: FRAME_STREAM, id: 0, off: 1, data: vec![2], ack: None })
+        .unwrap();
+    b.on_datagram(&dgram, 3);
     assert_eq!(b.sessions[&conn].delivered[&0], vec![1, 2]);
-    assert_eq!(b.sessions[&conn].stat_overlimit, 10);
+    // Stream 1025 closes the session (spec 6.3).
+    let extra = a
+        .send_frame(conn, &Frame { ftype: FRAME_STREAM, id: MAX_STREAMS as u32, off: 0, data: vec![1], ack: None })
+        .unwrap();
+    assert!(b.on_datagram(&extra, 3).is_empty());
+    assert!(!b.is_open(conn));
+    assert_eq!(b.stats.flow_violations, 1);
 }

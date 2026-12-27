@@ -29,7 +29,7 @@ impl ByteAdapter {
     pub fn new(conn: u64, stream: u32) -> ByteAdapter {
         ByteAdapter { conn, stream }
     }
-    pub fn write(&mut self, node: &mut Node, bytes: &[u8], tick: u64) -> Vec<Vec<u8>> {
+    pub fn write(&mut self, node: &mut Node, bytes: &[u8], tick: u64) -> (usize, Vec<Vec<u8>>) {
         node.send_bytes(self.conn, self.stream, bytes, tick)
     }
     pub fn read(&mut self, node: &mut Node) -> Vec<u8> {

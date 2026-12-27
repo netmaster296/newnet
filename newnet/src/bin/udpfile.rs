@@ -12,12 +12,14 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use newnet::cc::CcAlgo;
 use newnet::crypto::PeerRecord;
 use newnet::identity::Identity;
 use newnet::keyfile;
 use newnet::node::Node;
 use newnet::peerbook;
-use newnet::udp::UdpEndpoint;
+use newnet::session::TransportProfile;
+use newnet::udp::{UdpEndpoint, MAX_PEERS};
 
 const MAX_FILE_BYTES: u64 = 1 << 30;
 
@@ -47,6 +49,8 @@ struct Opts {
     file: Option<PathBuf>,
     to: Option<SocketAddr>,
     timeout_secs: u64,
+    mtu: usize,
+    cc: CcAlgo,
 }
 
 // Pure limit check: the sender refuses a file longer than the cap before
@@ -75,6 +79,8 @@ fn parse() -> Opts {
         file: None,
         to: None,
         timeout_secs: 30,
+        mtu: 1200,
+        cc: CcAlgo::NewReno,
     };
     let mut it = args.into_iter();
     o.mode = match it.next() {
@@ -106,6 +112,20 @@ fn parse() -> Opts {
             "--file" => o.file = Some(PathBuf::from(val())),
             "--to" => o.to = Some(val().parse().unwrap_or_else(|_| usage())),
             "--timeout-secs" => o.timeout_secs = val().parse().unwrap_or_else(|_| usage()),
+            "--mtu" => {
+                o.mtu = val().parse().unwrap_or_else(|_| usage());
+                if o.mtu != 1200 && o.mtu != 1453 {
+                    eprintln!("--mtu must be 1200 or 1453");
+                    exit(2);
+                }
+            }
+            "--cc" => {
+                o.cc = match val().as_str() {
+                    "newreno" => CcAlgo::NewReno,
+                    "bbr" => CcAlgo::Bbr,
+                    _ => usage(),
+                };
+            }
             _ => usage(),
         }
     }
@@ -276,7 +296,12 @@ fn main() {
             Ok(n) => n,
             Err(msg) => fail(msg),
         };
-        let mut ep = match UdpEndpoint::bind(node, &listen.to_string()) {
+        let profile = if o.mtu == 1453 {
+            TransportProfile::high_speed_a7().with_cc(o.cc)
+        } else {
+            TransportProfile::standard().with_cc(o.cc)
+        };
+        let mut ep = match UdpEndpoint::bind_with_profile(node, &listen.to_string(), MAX_PEERS, profile) {
             Ok(e) => e,
             Err(e) => fail(format!("cannot bind {listen}: {e}")),
         };
@@ -314,16 +339,26 @@ fn main() {
                 Err(e) => fail(format!("poll failed: {e}")),
             }
         };
-        ep.send_bytes(conn, 1, &(data.len() as u64).to_le_bytes());
-        ep.send_bytes(conn, 1, &data);
+        // Stream the 8-byte length prefix followed by the file bytes, obeying
+        // connection-level flow-control backpressure (spec 6.2).
+        let mut payload = Vec::with_capacity(8 + data.len());
+        payload.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        payload.extend_from_slice(&data);
+        let mut sent_off = 0usize;
         loop {
             if !ep.node.sessions.contains_key(&conn) {
                 fail("session ended before the file was acknowledged");
             }
-
+            if sent_off < payload.len() {
+                let accepted = ep.send_bytes(conn, 1, &payload[sent_off..]);
+                sent_off += accepted;
+            }
             let done = {
                 let s = ep.node.sessions.get(&conn).unwrap();
-                ep.queued() == 0 && s.in_flight_total() == 0 && s.queued_chunks() == 0
+                sent_off == payload.len()
+                    && ep.queued() == 0
+                    && s.in_flight_total() == 0
+                    && s.queued_chunks() == 0
             };
             if done {
                 break;
@@ -387,7 +422,12 @@ fn main() {
         Ok(n) => n,
         Err(msg) => fail(msg),
     };
-    let mut ep = match UdpEndpoint::bind(node, &listen.to_string()) {
+    let profile = if o.mtu == 1453 {
+        TransportProfile::high_speed_a7().with_cc(o.cc)
+    } else {
+        TransportProfile::standard().with_cc(o.cc)
+    };
+    let mut ep = match UdpEndpoint::bind_with_profile(node, &listen.to_string(), MAX_PEERS, profile) {
         Ok(e) => e,
         Err(e) => fail(format!("cannot bind {listen}: {e}")),
     };
@@ -466,7 +506,7 @@ fn main() {
                         // stored: 0 stored, 1 failure. This is the sender's
                         // cue to close, so the verdict must go out even when
                         // the write failed.
-                        ep.send_bytes(c, 2, &[if stored { 0 } else { 1 }]);
+                        let _ = ep.send_bytes(c, 2, &[if stored { 0 } else { 1 }]);
                         if stored {
                             println!("received {n} bytes");
                         }

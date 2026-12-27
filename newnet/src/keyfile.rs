@@ -37,6 +37,12 @@ pub struct KeyFile {
     pub secret: [u8; 32],
 }
 
+impl Drop for KeyFile {
+    fn drop(&mut self) {
+        crate::asm_accel::secure_zero(&mut self.secret);
+    }
+}
+
 // A name is 1 to 64 bytes of `a-z 0-9 . _ -` (spec 3.1): the same rule the
 // wire Hello enforces, so a name that reaches the wire is one the files hold.
 pub fn valid_name(s: &str) -> bool {
@@ -330,7 +336,7 @@ mod tests {
             let want = if n.contains('\n') { KeyError::BadFormat } else { KeyError::BadName };
             assert_eq!(decode_secret_file(&text), Err(want), "decode {n:?}");
         }
-        assert_eq!(generate("alice").map(|k| k.name), Ok("alice".to_string()));
+        assert_eq!(generate("alice").map(|k| k.name.clone()), Ok("alice".to_string()));
     }
 
     #[test]

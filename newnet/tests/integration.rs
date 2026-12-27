@@ -117,7 +117,7 @@ fn streams_are_independent_no_head_of_line_blocking() {
 
     // Big blob on stream 2 with one chunk held back; text on stream 1 flows.
     let blob = vec![42u8; 5000]; // 5 chunks
-    let blob_pkts = a.send_bytes(conn, 2, &blob, 0);
+    let (_, blob_pkts) = a.send_bytes(conn, 2, &blob, 0);
     for (i, p) in blob_pkts.iter().enumerate() {
         if i != 2 {
             b.on_datagram(p, 1); // chunk 2 "lost"
