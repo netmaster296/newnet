@@ -134,4 +134,4 @@ cargo build --release
 
 ## Licence
 
-GPL-3.0-only. Copyright (C) 2026 netmaster296. See [`LICENSE`](LICENSE).
+Project Redemption Strong-Copyleft License (`PR-SCL v1.0`, Network-Copyleft, Anti-Capture Edition). Copyright (c) 2026 Jack Thomas Mann, Jr. and newnet Contributors. See [`LICENSE`](LICENSE).
